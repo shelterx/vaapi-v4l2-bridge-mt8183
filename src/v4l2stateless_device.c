@@ -680,6 +680,12 @@ static int decode_submit_inner(struct v4l2sl_context *ctx, int out_buf_idx,
 {
     struct pollfd pfd;
     int cap_buf_idx, done_cap, done_out;
+    /* Set only when this decode *popped* a slot from the free pool. A surface
+     * that already decoded owns its slot (surf->buf_index), so returning that
+     * one on a failure would let the next surface claim it too and the two
+     * would overwrite each other - the "earlier picture from the stream"
+     * symptom. */
+    int cap_popped = 0;
 
     if (!ctx || ctx->v4l2_fd < 0 || ctx->request_fd < 0)
         return -1;
@@ -704,12 +710,14 @@ static int decode_submit_inner(struct v4l2sl_context *ctx, int out_buf_idx,
             return -1;
         }
         cap_buf_idx = ctx->free_cap_bufs[--ctx->n_free_cap];
+        cap_popped = 1;
     }
 
     if (v4l2sl_queue_output(ctx, out_buf_idx, bytesused, timestamp) < 0) {
         fprintf(stderr, "v4l2stateless: QBUF output[%d] failed\n", out_buf_idx);
         v4l2sl_out_pool_push(ctx, out_buf_idx);
-        v4l2sl_cap_pool_push(ctx, cap_buf_idx);
+        if (cap_popped)
+            v4l2sl_cap_pool_push(ctx, cap_buf_idx);
         return -1;
     }
 
@@ -717,7 +725,8 @@ static int decode_submit_inner(struct v4l2sl_context *ctx, int out_buf_idx,
      * buffers in a request (vb2 answers EPERM for them). */
     if (v4l2sl_queue_capture(ctx, cap_buf_idx, ctx->request_fd) < 0) {
         fprintf(stderr, "v4l2stateless: QBUF capture[%d] failed\n", cap_buf_idx);
-        v4l2sl_cap_pool_push(ctx, cap_buf_idx);
+        if (cap_popped)
+            v4l2sl_cap_pool_push(ctx, cap_buf_idx);
         /* Recover the bitstream buffer so the pool does not leak. */
         pfd.fd = ctx->v4l2_fd;
         pfd.events = POLLOUT;
@@ -773,7 +782,8 @@ static int decode_submit_inner(struct v4l2sl_context *ctx, int out_buf_idx,
             V4L2SL_LOG_LIMITED(&site_decode_error,
                                "capture buf[%d] V4L2_BUF_FLAG_ERROR -> skip\n",
                                done_cap);
-            v4l2sl_cap_pool_push(ctx, done_cap);
+            if (cap_popped)
+                v4l2sl_cap_pool_push(ctx, done_cap);
             done_cap = -2;
         }
     }
