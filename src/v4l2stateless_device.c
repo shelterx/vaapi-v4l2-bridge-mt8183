@@ -1589,11 +1589,15 @@ static int pull_capture_inner(struct v4l2sl_context *ctx,
         }
     }
     int geom_ok = surf->bo_uv_rows == 0 || surf->bo_uv_rows == alh;
+    /* The mdp3 "gave up" flag gates the MDP3 engine only. It must not gate the
+     * GPU: the step-down above sets detile = GPU precisely because MDP3 is
+     * disabled for the rest of the session, and nothing ever clears that flag
+     * (the only reset is the MDP3 init path), so requiring !mdp3.disabled here
+     * sent every frame of a stepped-down context through the software de-tile
+     * while the log claimed GPU. */
     hw_try = (fcc == V4L2_PIX_FMT_MM21) && surf->gbm_bo && geom_ok &&
-             !ctx->mdp3.disabled &&
-             (ctx->detile == V4L2SL_DETILE_MDP3 ||
-              (ctx->detile == V4L2SL_DETILE_GPU &&
-               v4l2sl_gpu_usable()));
+             ((ctx->detile == V4L2SL_DETILE_MDP3 && !ctx->mdp3.disabled) ||
+              (ctx->detile == V4L2SL_DETILE_GPU && v4l2sl_gpu_usable()));
     if (!hw_try) {
         if (v4l2sl_mmap_one_capture(ctx, buf_index) < 0)
             return -1;
@@ -1641,7 +1645,7 @@ static int pull_capture_inner(struct v4l2sl_context *ctx,
          * fence before anyone can sample it. A failure disables the GPU path
          * for the session and the software de-tile below rewrites the bo.
          */
-        if (surf->gbm_bo && !ctx->mdp3.disabled && geom_ok &&
+        if (surf->gbm_bo && geom_ok &&
             ctx->detile == V4L2SL_DETILE_GPU &&
             v4l2sl_gpu_usable()) {
             /*
