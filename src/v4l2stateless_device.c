@@ -341,6 +341,7 @@ int v4l2sl_streamoff(int fd, enum v4l2_buf_type type)
 }
 
 static void release_ctx_capture_surfaces(struct v4l2sl_context *ctx);
+static int v4l2sl_grow_capture_pool(struct v4l2sl_context *ctx);
 static void v4l2sl_unmap_capture_buffers(struct v4l2sl_context *ctx);
 static int v4l2sl_mmap_one_capture(struct v4l2sl_context *ctx, int index);
 
@@ -702,6 +703,17 @@ static int decode_submit_inner(struct v4l2sl_context *ctx, int out_buf_idx,
         ctx->current_surface->buf_index >= 0)
         cap_buf_idx = ctx->current_surface->buf_index;
     if (cap_buf_idx < 0) {
+        /*
+         * Allocate more before giving up. Growth used to happen in the export
+         * path, which claimed a capture slot per exported surface; a tiled
+         * capture is exported as the bo instead (no claim), so this is now the
+         * only place that sees the pool exhausted. Without it a client that
+         * keeps more surfaces live than the initial pool fails every frame
+         * after the slots run out ("no free capture buffer", then a failed
+         * vaEndPicture), which is what a 12-buffer pool did under Chromium.
+         */
+        if (ctx->n_free_cap == 0)
+            (void)v4l2sl_grow_capture_pool(ctx);
         if (ctx->n_free_cap == 0) {
             V4L2SL_LOG_LIMITED(&site_no_cap_buf,
                                "no free capture buffer\n");
