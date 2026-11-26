@@ -538,6 +538,25 @@ static void probe_cache_store(const char *path, const char *boot,
         unlink(tmp);
 }
 
+/* The MDP3 m2m also exposes rotation and has no coded OUTPUT format, so it
+ * passes every VPP test above - but it is the de-tiler's engine. Handing it
+ * out as a VPP lets a client's scaling jobs run on the same hardware as our
+ * de-tile (mtk-mdp3 gives each open() its own context, so nothing fails, the
+ * two just interleave). */
+static int node_is_de_tile_engine(const char *path)
+{
+    struct v4l2_capability cap;
+    int fd, m;
+
+    fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    m = ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0 &&
+        strstr((const char *)cap.driver, "mdp3") != NULL;
+    close(fd);
+    return m;
+}
+
 /* Single pass over /dev/video*: decoders by OUTPUT fourcc (skipping JPEG
  * capture nodes), plus the JPEG encoder and VPP m2m nodes. */
 static int scan_all_uncached(char *h264_out, char *hevc_out, char *av1_out,
@@ -565,6 +584,7 @@ static int scan_all_uncached(char *h264_out, char *hevc_out, char *av1_out,
             copy_path(jpeg_enc_out, out_len, raw[i].path);
         if (raw[i].has_rotate && !raw[i].has_jpeg_cap &&
             !node_has_coded_output(&raw[i]) &&
+            !node_is_de_tile_engine(raw[i].path) &&
             vpp_out && out_len && !vpp_out[0])
             copy_path(vpp_out, out_len, raw[i].path);
         if (!node_has_coded_output(&raw[i]))
