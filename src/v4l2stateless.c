@@ -2475,8 +2475,17 @@ v4l2sl_export_surface_handle(VADriverContextP ctx, VASurfaceID surface_id,
      * EXPBUF path the client does sample, needs the surface's own slot.
      */
     if (v4l2sl_expbuf_export_wanted() && c && c->v4l2_fd >= 0) {
-        int w = c->width > 0 ? c->width : (int)surf->width;
-        int h = c->height > 0 ? c->height : (int)surf->height;
+        /*
+         * Prefer the surface's own size. The client exports its surface pool
+         * before decoding anything, and it reconfigures the context when the
+         * stream changes, so the context can describe a different geometry
+         * than the surfaces that were actually created. Building the bo from
+         * the wrong one leaves bo_uv_rows != the negotiated capture height,
+         * which makes geom_ok false and quietly drops that context onto the
+         * software de-tile even though its tier says gpu.
+         */
+        int w = surf->width > 0 ? (int)surf->width : c->width;
+        int h = surf->height > 0 ? (int)surf->height : c->height;
 
         if (v4l2sl_ensure_capture(c, w, h, c->cap_pixelformat) == 0) {
             if (c->cap_pixelformat != V4L2_PIX_FMT_MM21) {
