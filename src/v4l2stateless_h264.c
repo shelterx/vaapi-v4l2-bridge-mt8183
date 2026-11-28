@@ -597,19 +597,20 @@ VAStatus v4l2sl_h264_translate(struct v4l2sl_context *ctx,
      * nothing is left queued in the kernel — do NOT push out_buf_idx back.
      */
     int done_cap = v4l2sl_decode_submit(ctx, out_buf_idx, (uint32_t)total, timestamp);
+    /* -2 before < 0: -2 *is* negative and means "corrupt frame, skip it", which
+     * must not become a failed entrypoint (Chrome caches those for the whole
+     * session). AV1, VP8 and MPEG-2 already test it this way. */
+    if (done_cap == -2) {
+        if (ctx->current_surface)
+            ctx->current_surface->status = VASurfaceSkipped;
+        return VA_STATUS_SUCCESS;
+    }
     if (done_cap < 0) {
         if (v4l2sl_debug)
             fprintf(stderr,
                     "v4l2stateless: H.264 decode_submit ret=%d (request_fd=%d v4l2_fd=%d)\n",
                     done_cap, ctx->request_fd, ctx->v4l2_fd);
         return VA_STATUS_ERROR_OPERATION_FAILED;
-    }
-    if (done_cap == -2) {
-        /* Corrupt frame (V4L2_BUF_FLAG_ERROR): mark and succeed — a failed
-         * entrypoint would be cached by Chrome for the whole session. */
-        if (ctx->current_surface)
-            ctx->current_surface->status = VASurfaceSkipped;
-        return VA_STATUS_SUCCESS;
     }
 
     /* Attach the decoded frame to the target surface */
