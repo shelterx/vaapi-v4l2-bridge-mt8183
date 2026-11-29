@@ -19,6 +19,7 @@ gbm_dep = dependency('gbm')
 egl_dep = dependency('egl')
 glesv2_dep = dependency('glesv2')
 thread_dep = dependency('threads')
+dl_dep = cc.find_library('dl', required: false)
 
 # Get the driver install directory from libva
 libva_driverdir = libva_dep.get_variable(pkgconfig: 'driverdir')
@@ -134,6 +135,17 @@ test_capture_cpu_view = executable('test_capture_cpu_view',
 )
 
 test('capture_cpu_view', test_capture_cpu_view)
+
+# Drives the real H.264 encoder through a fake vb2 device: no VPU needed, and
+# it pins the session-reuse and queue-cycle properties that broke three times.
+test_h264enc_session = executable('test_h264enc_session',
+  files('tests/test_h264enc_session.c'),
+  link_with: libv4l2sl_core,
+  include_directories: inc,
+  dependencies: [libva_dep, libdrm_dep, gbm_dep, thread_dep, dl_dep],
+)
+
+test('h264enc_session', test_h264enc_session)
 
 # Lifecycle test: no decoder, no video. It loads the built driver shared
 # object the same way libva does (LIBVA_DRIVERS_PATH makes libva open that
