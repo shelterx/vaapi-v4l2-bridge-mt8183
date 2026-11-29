@@ -136,6 +136,46 @@ static int enc_has_slice(const uint8_t *p, int n)
     return 0;
 }
 
+/* Setup died before the session was persisted: nothing owns the fd or the
+ * mappings yet, so release them here. They used to leak on every failure. */
+static void enc_discard_setup(int fd, void *maps[2][ENC_NBUFS][MAX_PLANES],
+                              size_t lens[2][ENC_NBUFS][MAX_PLANES],
+                              int n_out, int n_cap)
+{
+    for (int i = 0; i < n_out && i < ENC_NBUFS; i++)
+        for (unsigned pl = 0; pl < MAX_PLANES; pl++)
+            if (maps[0][i][pl] && maps[0][i][pl] != MAP_FAILED)
+                munmap(maps[0][i][pl], lens[0][i][pl]);
+    for (int i = 0; i < n_cap && i < ENC_NBUFS; i++)
+        if (maps[1][i][0] && maps[1][i][0] != MAP_FAILED)
+            munmap(maps[1][i][0], lens[1][i][0]);
+    if (fd >= 0)
+        close(fd);
+}
+
+/* Applied on setup and again for every picture: with a persistent session the
+ * client's per-frame rate-control updates (ffmpeg sends one per frame) have to
+ * reach the encoder, or it keeps coding at whatever the first frame left it
+ * with. */
+static void enc_apply_controls(int fd, uint32_t bitrate, uint32_t gop,
+                               uint32_t profile, int level_idc)
+{
+    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_PROFILE, (int)profile);
+    /* Frame-level rate control has to be switched on explicitly: without it
+     * the encoder keeps its default QP and the bitrate request quietly does
+     * nothing. */
+    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1);
+    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+             V4L2_MPEG_VIDEO_BITRATE_MODE_CBR);
+    if (bitrate)
+        enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE, (int)bitrate);
+    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, 40);
+    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, (int)gop);
+    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, (int)gop);
+    if (level_idc)
+        enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL, (int)enc_level((uint8_t)level_idc));
+}
+
 void v4l2sl_h264_enc_teardown(struct v4l2sl_context *ctx)
 {
     struct v4l2sl_enc_session *e = &ctx->enc;
@@ -183,6 +223,10 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
     int fd = -1, i, n_out = 0, n_cap = 0, capplane = -1;
     unsigned w, h, stride, y_size, uv_size;
     VAStatus st = VA_STATUS_ERROR_OPERATION_FAILED;
+    int reuse = 0;
+
+    memset(maps, 0, sizeof(maps));
+    memset(lens, 0, sizeof(lens));
 
     for (i = 0; i < num_buffers; i++) {
         VAEncMiscParameterBuffer *m;
@@ -230,6 +274,9 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
     }
     if (seq && seq->intra_period)
         ctx->enc_gop = seq->intra_period;
+    /* Needed by the session-cache check below, not just by setup: reading it
+     * there before assignment made the check always fail. */
+    intra_period = ctx->enc_gop ? ctx->enc_gop : 30;
 
     coded = enc_buffer_by_id(ctx, pic->coded_buf);
     if (!coded || !coded->data) {
@@ -258,6 +305,7 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
                      e->profile == enc_profile((uint32_t)ctx->profile);
 
         if (cached) {
+            reuse = 1;
             fd = e->fd;
             n_out = e->n_out;
             n_cap = e->n_cap;
@@ -297,7 +345,7 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
     if (enc_xioctl(fd, VIDIOC_S_FMT, &cfmt) < 0) {
         fprintf(stderr, "v4l2stateless: h264enc S_FMT capture: %s\n",
                 strerror(errno));
-        goto out;
+        goto fail;
     }
 
     memset(&ofmt, 0, sizeof(ofmt));
@@ -309,30 +357,12 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
     if (enc_xioctl(fd, VIDIOC_S_FMT, &ofmt) < 0) {
         fprintf(stderr, "v4l2stateless: h264enc S_FMT output: %s\n",
                 strerror(errno));
-        goto out;
+        goto fail;
     }
 
-    /* The sequence buffer carries no profile idc; the profile lives in the
-     * config (VAProfileH264*), which is what the client asked for. */
-    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_PROFILE,
-             (int)enc_profile((uint32_t)ctx->profile));
-    /* Frame-level rate control has to be switched on explicitly: without it
-     * the encoder keeps its default QP and the bitrate request quietly does
-     * nothing (blocky output however much bandwidth the caller asks for). */
-    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1);
-    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
-             V4L2_MPEG_VIDEO_BITRATE_MODE_CBR);
-    if (bitrate)
-        enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE, (int)bitrate);
-    /* Bound the worst case: the driver default max QP is permissive enough to
-     * produce visible blocking on motion at a sane bitrate. */
-    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, 40);
-    intra_period = ctx->enc_gop ? ctx->enc_gop : 30;
-    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, (int)intra_period);
-    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, (int)intra_period);
-    if (seq && seq->level_idc)
-        enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL,
-                 (int)enc_level(seq->level_idc));
+    enc_apply_controls(fd, bitrate, intra_period,
+                       enc_profile((uint32_t)ctx->profile),
+                       seq ? (int)seq->level_idc : 0);
     if (getenv("V4L2SL_DEBUG"))
         fprintf(stderr,
                 "v4l2stateless: h264enc %ux%u profile=%u bitrate=%u gop=%u "
@@ -347,7 +377,7 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
     if (enc_xioctl(fd, VIDIOC_REQBUFS, &req) < 0) {
         fprintf(stderr, "v4l2stateless: h264enc REQBUFS cap: %s\n",
                 strerror(errno));
-        goto out;
+        goto fail;
     }
     n_cap = (int)req.count;
 
@@ -355,7 +385,7 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
     if (enc_xioctl(fd, VIDIOC_REQBUFS, &req) < 0) {
         fprintf(stderr, "v4l2stateless: h264enc REQBUFS out: %s\n",
                 strerror(errno));
-        goto out;
+        goto fail;
     }
     n_out = (int)req.count;
 
@@ -376,14 +406,14 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
         buf.length = nplanes_out;
         buf.m.planes = planes;
         if (enc_xioctl(fd, VIDIOC_QUERYBUF, &buf) < 0)
-            goto out;
+            goto fail;
         for (unsigned pl = 0; pl < nplanes_out; pl++) {
             lens[0][i][pl] = planes[pl].length;
             maps[0][i][pl] = mmap(NULL, planes[pl].length,
                                   PROT_READ | PROT_WRITE, MAP_SHARED, fd,
                                   planes[pl].m.mem_offset);
             if (maps[0][i][pl] == MAP_FAILED)
-                goto out;
+                goto fail;
         }
     }
     for (i = 0; i < n_cap; i++) {
@@ -395,12 +425,12 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
         buf.length = 1;
         buf.m.planes = planes;
         if (enc_xioctl(fd, VIDIOC_QUERYBUF, &buf) < 0)
-            goto out;
+            goto fail;
         lens[1][i][0] = planes[0].length;
         maps[1][i][0] = mmap(NULL, planes[0].length, PROT_READ | PROT_WRITE,
                              MAP_SHARED, fd, planes[0].m.mem_offset);
         if (maps[1][i][0] == MAP_FAILED)
-            goto out;
+            goto fail;
     }
 
     /* Persist: the formats, mappings and fd live as long as the context. */
@@ -432,6 +462,10 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
     }
 
 have_session:
+    enc_apply_controls(fd, bitrate, intra_period,
+                       enc_profile((uint32_t)ctx->profile),
+                       seq ? (int)seq->level_idc : 0);
+
     /* Fill the source frame. */
     {
         uint8_t *dst = maps[0][0][0];
@@ -452,7 +486,10 @@ have_session:
                            (size_t)y * src_stride, w);
     }
 
-    /* Queue capture buffers before STREAMON, then the source frame. */
+    /* Fresh session: queue every coded buffer, then start streaming. A reused
+     * session is already streaming and its coded buffers are all queued (each
+     * one is handed back as soon as its bytes are copied out, below). */
+    if (!reuse)
     for (i = 0; i < n_cap; i++) {
         memset(&buf, 0, sizeof(buf));
         memset(planes, 0, sizeof(planes));
@@ -464,16 +501,16 @@ have_session:
         planes[0].bytesused = (unsigned)lens[1][i][0];
         planes[0].length = (unsigned)lens[1][i][0];
         if (enc_xioctl(fd, VIDIOC_QBUF, &buf) < 0)
-            goto out;
+            goto fail;
     }
-    {
+    if (!reuse) {
         enum v4l2_buf_type t = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 
         if (enc_xioctl(fd, VIDIOC_STREAMON, &t) < 0)
-            goto out;
+            goto fail;
         t = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
         if (enc_xioctl(fd, VIDIOC_STREAMON, &t) < 0)
-            goto out;
+            goto fail;
     }
 
     memset(&buf, 0, sizeof(buf));
@@ -492,7 +529,7 @@ have_session:
     if (enc_xioctl(fd, VIDIOC_QBUF, &buf) < 0) {
         fprintf(stderr, "v4l2stateless: h264enc QBUF source: %s\n",
                 strerror(errno));
-        goto streamoff;
+        goto fail;
     }
 
     {
@@ -500,14 +537,14 @@ have_session:
 
         if (poll(&pfd, 1, 1000) <= 0) {
             fprintf(stderr, "v4l2stateless: h264enc timeout\n");
-            goto streamoff;
+            goto fail;
         }
     }
 
     {
         uint32_t cap = coded->size;
         uint32_t total = 0;
-        int tries;
+        int tries, got_slice = 0;
 
         if (sizeof(*seg) < cap)
             cap -= (uint32_t)sizeof(*seg);
@@ -532,6 +569,9 @@ have_session:
             }
             capplane = (int)buf.index;
             used = (int)planes[0].bytesused;
+            if (v4l2sl_debug)
+                fprintf(stderr, "v4l2stateless: h264enc cap idx=%d used=%d\n",
+                        capplane, used);
             if (used > 0) {
                 uint32_t room = cap - total;
                 uint32_t n = (uint32_t)used < room ? (uint32_t)used : room;
@@ -539,10 +579,11 @@ have_session:
                 memcpy(seg->buf + total, maps[1][capplane][0], n);
                 total += n;
             }
-            if (used > 0 && enc_has_slice(maps[1][capplane][0], used))
-                break;
-            /* Parameter sets only: give the buffer back and wait for the
-             * slice, which the encoder emits into a second buffer. */
+            got_slice = used > 0 && enc_has_slice(maps[1][capplane][0], used);
+            /* The bytes are copied out, so the buffer goes straight back to
+             * the encoder. Without this a reused session runs dry, or QBUFs a
+             * buffer that is still queued (vb2: EINVAL). If it held only the
+             * parameter sets, the slice follows in a second buffer. */
             memset(&buf, 0, sizeof(buf));
             memset(planes, 0, sizeof(planes));
             buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
@@ -553,16 +594,41 @@ have_session:
             planes[0].bytesused = (unsigned)lens[1][capplane][0];
             planes[0].length = (unsigned)lens[1][capplane][0];
             if (enc_xioctl(fd, VIDIOC_QBUF, &buf) < 0)
+                goto fail;
+            if (got_slice)
                 break;
         }
+        if (!total)
+            goto fail;
         seg->size = total;
         seg->bit_offset = 0;
         seg->status = 0;
         seg->next = NULL;
-        st = total ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_OPERATION_FAILED;
     }
 
-streamoff:
-out:
+    /* Take the source frame back: it is DONE once the encoder consumed it, and
+     * QBUF on a buffer never dequeued is EINVAL, so a persistent session could
+     * not queue its next picture without this. */
+    memset(&buf, 0, sizeof(buf));
+    memset(planes, 0, sizeof(planes));
+    buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    buf.memory = V4L2_MEMORY_MMAP;
+    buf.length = nplanes_out;
+    buf.m.planes = planes;
+    if (enc_xioctl(fd, VIDIOC_DQBUF, &buf) < 0) {
+        fprintf(stderr, "v4l2stateless: h264enc DQBUF source: %s\n",
+                strerror(errno));
+        goto fail;
+    }
+    return VA_STATUS_SUCCESS;
+
+fail:
+    /* Any failure can leave buffers in a state the next picture does not
+     * expect: drop the session so it rebuilds from a clean device instead of
+     * failing the same way for ever. */
+    if (ctx->enc.valid)
+        v4l2sl_h264_enc_teardown(ctx);
+    else
+        enc_discard_setup(fd, maps, lens, n_out, n_cap);
     return st;
 }
