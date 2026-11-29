@@ -2554,6 +2554,27 @@ v4l2sl_export_surface_handle(VADriverContextP ctx, VASurfaceID surface_id,
         int w = surf->width > 0 ? (int)surf->width : c->width;
         int h = surf->height > 0 ? (int)surf->height : c->height;
 
+        /*
+         * Never renegotiate a queue that is already streaming: ensure_capture()
+         * would STREAMOFF the decoder and release every capture surface,
+         * including ones the client is holding. A client that exports a larger
+         * surface mid-stream is asking for something VA does not offer, so keep
+         * the live geometry and size the bo from that.
+         */
+        if (c->streamed) {
+            if (c->cap_width && w > (int)c->cap_width)
+                w = (int)c->cap_width;
+            if (c->cap_height && h > (int)c->cap_height)
+                h = (int)c->cap_height;
+            if (v4l2sl_debug &&
+                (w < (int)surf->width || h < (int)surf->height))
+                fprintf(stderr,
+                        "v4l2stateless: export surf=%u asked %dx%d while "
+                        "streaming at %ux%u; keeping the live geometry\n",
+                        (unsigned)surf->surface_id, (int)surf->width,
+                        (int)surf->height, c->cap_width, c->cap_height);
+        }
+
         if (v4l2sl_ensure_capture(c, w, h, c->cap_pixelformat) == 0) {
             if (c->cap_pixelformat != V4L2_PIX_FMT_MM21) {
                 if (surf->buf_index < 0)

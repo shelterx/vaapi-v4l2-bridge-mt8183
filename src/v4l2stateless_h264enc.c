@@ -408,7 +408,9 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
                 strerror(errno));
         goto fail;
     }
-    n_cap = (int)req.count;
+    /* req.count is the driver's, not ours: clamp before it indexes the
+     * ENC_NBUFS-sized mapping tables. */
+    n_cap = (int)req.count > ENC_NBUFS ? ENC_NBUFS : (int)req.count;
 
     req.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     if (enc_xioctl(fd, VIDIOC_REQBUFS, &req) < 0) {
@@ -416,7 +418,7 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
                 strerror(errno));
         goto fail;
     }
-    n_out = (int)req.count;
+    n_out = (int)req.count > ENC_NBUFS ? ENC_NBUFS : (int)req.count;
 
     /* Re-read: the driver finalises plane count/sizes once both formats are
      * known, and queueing with the pre-negotiation lengths is EINVAL. */
@@ -565,7 +567,7 @@ have_session:
     {
         struct pollfd pfd = { .fd = fd, .events = POLLIN };
 
-        if (poll(&pfd, 1, 1000) <= 0) {
+        if (v4l2sl_poll_intr(&pfd, 1, 1000) <= 0) {
             fprintf(stderr, "v4l2stateless: h264enc timeout\n");
             goto fail;
         }
@@ -582,7 +584,7 @@ have_session:
             struct pollfd pfd = { .fd = fd, .events = POLLIN };
             int used;
 
-            if (poll(&pfd, 1, 1000) <= 0) {
+            if (v4l2sl_poll_intr(&pfd, 1, 1000) <= 0) {
                 fprintf(stderr, "v4l2stateless: h264enc timeout\n");
                 break;
             }
