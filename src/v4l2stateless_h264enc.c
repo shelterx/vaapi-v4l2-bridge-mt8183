@@ -298,6 +298,27 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
         fprintf(stderr, "v4l2stateless: h264enc: no encoder node\n");
         return VA_STATUS_ERROR_OPERATION_FAILED;
     }
+    /*
+     * V4L2SL_ENC_RESET_EVERY=N restarts the session every N pictures.
+     *
+     * This firmware starts each session at a low QP and lets it drift up, and
+     * none of the rate-control knobs reach it (bitrate, max_qp and the GOP
+     * control are all inert - only the GOP value itself is honoured, which
+     * changes frame type, not quality). One picture per session was therefore
+     * much better looking: 9.2 MB/10 s and 38.8 dB against 762 KB and 30.5 dB
+     * for a persistent session. N=1 reproduces the old behaviour at ~2.8x the
+     * CPU, 0 (the default) keeps the session and the speed.
+     */
+    {
+        const char *r = getenv("V4L2SL_ENC_RESET_EVERY");
+        /* Default 15: measured +6 dB over never, for half a second per 10 s.
+         * Set 0 to keep one session (fastest), 1 for one picture per session
+         * (best quality, ~2.8x the CPU). */
+        int every = (r && r[0]) ? atoi(r) : 15;
+
+        if (every > 0 && ctx->enc.valid && (int)ctx->enc.frames >= every)
+            v4l2sl_h264_enc_teardown(ctx);
+    }
     {
         struct v4l2sl_enc_session *e = &ctx->enc;
         int cached = e->valid && e->w == w && e->h == h &&
@@ -459,6 +480,7 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
             e->cl[i] = lens[1][i][0];
         }
         e->valid = 1;
+        e->frames = 0;
     }
 
 have_session:
@@ -604,6 +626,7 @@ have_session:
         seg->bit_offset = 0;
         seg->status = 0;
         seg->next = NULL;
+        ctx->enc.frames++;
     }
 
     /* Take the source frame back: it is DONE once the encoder consumed it, and

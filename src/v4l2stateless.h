@@ -282,6 +282,7 @@ struct v4l2sl_enc_session {
     unsigned w, h, planes, stride, y_size, uv_size;
     uint32_t bitrate, gop, profile;
     int n_out, n_cap;
+    unsigned frames;     /* pictures encoded in this session */
     void *om[2][4];      /* [index][plane] output mappings */
     size_t ol[2][4];
     void *cm[4];
