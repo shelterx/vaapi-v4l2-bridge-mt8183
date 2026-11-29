@@ -345,6 +345,11 @@ struct v4l2sl_context {
     uint32_t cap_num_planes;   /* capture plane count (2 for MM21), learned at
                                 * setup so QBUF does not need a QUERYBUF */
 
+    /* Encode parameters, remembered from what the client sent: it may send
+     * rate control on the first picture only, and re-applying defaults every
+     * frame would silently drop its bitrate. */
+    uint32_t enc_bitrate, enc_gop;
+
     /* Frame counter for V4L2 timestamps (DPB reference matching) */
     uint64_t frame_count;
 

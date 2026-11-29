@@ -508,8 +508,12 @@ v4l2sl_get_config_attributes(VADriverContextP ctx,
             /* The stateful encoder does its own rate control in firmware; the
              * modes it can honour are CBR and VBR. Reporting nothing makes
              * clients (ffmpeg) refuse to open the encoder at all. */
+            /* CBR only: the MTK encoder rejects any other mode
+             * (mtk_vcodec_enc.c rejects BITRATE_MODE != CBR). Offering VBR
+             * made ffmpeg choose it, and the request was then refused, so the
+             * bitrate silently did not apply. */
             attrib_list[i].value = (entrypoint == VAEntrypointEncSlice)
-                                       ? (VA_RC_CBR | VA_RC_VBR)
+                                       ? VA_RC_CBR
                                        : VA_ATTRIB_NOT_SUPPORTED;
             break;
         case VAConfigAttribEncMaxRefFrames:

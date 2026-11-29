@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -76,6 +77,20 @@ static const uint8_t *enc_surface_nv12(struct v4l2sl_surface *s,
         return s->cpu_ptr;
     }
     return NULL;
+}
+
+/* level_idc (H.264 syntax, e.g. 42 for 4.2) -> the V4L2 enum the driver takes.
+ * MT8183 caps at 4.2, so anything above it is clamped. */
+static uint32_t enc_level(uint8_t level_idc)
+{
+    switch (level_idc) {
+    case 30: return V4L2_MPEG_VIDEO_H264_LEVEL_3_0;
+    case 31: return V4L2_MPEG_VIDEO_H264_LEVEL_3_1;
+    case 32: return V4L2_MPEG_VIDEO_H264_LEVEL_3_2;
+    case 40: return V4L2_MPEG_VIDEO_H264_LEVEL_4_0;
+    case 41: return V4L2_MPEG_VIDEO_H264_LEVEL_4_1;
+    default: return V4L2_MPEG_VIDEO_H264_LEVEL_4_2;
+    }
 }
 
 /* VAProfile -> V4L2 profile. The client's VAProfile is the authority: the
@@ -179,8 +194,17 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
     /* Sequence params are optional: a client may send them once, or not at all
      * (ffmpeg sends picture + rate control per frame). The profile comes from
      * the config, the rest has a sane default. */
-    if (!seq && bitrate == 0)
+    /* Remember what the client asked for; it may send it only once, and the
+     * controls are re-applied every picture. */
+    if (bitrate) {
+        ctx->enc_bitrate = bitrate;
+    } else if (ctx->enc_bitrate) {
+        bitrate = ctx->enc_bitrate;
+    } else {
         bitrate = 2000000;
+    }
+    if (seq && seq->intra_period)
+        ctx->enc_gop = seq->intra_period;
 
     coded = enc_buffer_by_id(ctx, pic->coded_buf);
     if (!coded || !coded->data) {
@@ -240,11 +264,35 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
      * config (VAProfileH264*), which is what the client asked for. */
     enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_PROFILE,
              (int)enc_profile((uint32_t)ctx->profile));
+    /* Frame-level rate control has to be switched on explicitly: without it
+     * the encoder keeps its default QP and the bitrate request quietly does
+     * nothing (blocky output however much bandwidth the caller asks for). */
+    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1);
+    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+             V4L2_MPEG_VIDEO_BITRATE_MODE_CBR);
     if (bitrate)
         enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE, (int)bitrate);
-    intra_period = (seq && seq->intra_period) ? seq->intra_period : 30;
+    /* Bound the worst case: the driver default max QP is permissive enough to
+     * produce visible blocking on motion at a sane bitrate. */
+    {
+        /* Temporary sweep knob: is the output QP-bound rather than
+         * rate-bound? V4L2SL_ENC_MAXQP=25|40|51. */
+        const char *q = getenv("V4L2SL_ENC_MAXQP");
+
+        enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_MAX_QP,
+                 q && q[0] ? atoi(q) : 40);
+    }
+    intra_period = ctx->enc_gop ? ctx->enc_gop : 30;
     enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, (int)intra_period);
     enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, (int)intra_period);
+    if (seq && seq->level_idc)
+        enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL,
+                 (int)enc_level(seq->level_idc));
+    if (getenv("V4L2SL_DEBUG"))
+        fprintf(stderr,
+                "v4l2stateless: h264enc %ux%u profile=%u bitrate=%u gop=%u "
+                "maxqp=40\n", w, h, (unsigned)enc_profile((uint32_t)ctx->profile),
+                bitrate, intra_period);
 
     /* Capture first: it is what the encoder produces into. */
     memset(&req, 0, sizeof(req));
