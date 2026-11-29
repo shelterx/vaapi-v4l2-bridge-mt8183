@@ -742,6 +742,10 @@ VAStatus v4l2sl_mpeg2_translate(struct v4l2sl_context *ctx,
                                 int num_buffers);
 
 /* JPEG encode / VPP */
+/* H.264 hardware encode: one picture in, one VACodedBufferSegment out. */
+VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
+                                struct v4l2sl_buffer **buffers,
+                                int num_buffers);
 VAStatus v4l2sl_jpeg_encode(struct v4l2sl_context *ctx,
                             struct v4l2sl_buffer **buffers, int num_buffers);
 VAStatus v4l2sl_vpp_run(struct v4l2sl_context *ctx,

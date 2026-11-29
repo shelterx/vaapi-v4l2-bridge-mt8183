@@ -489,7 +489,6 @@ v4l2sl_get_config_attributes(VADriverContextP ctx,
                              int num_attribs)
 {
     (void)ctx;
-    (void)entrypoint;
 
     for (int i = 0; i < num_attribs; i++) {
         switch (attrib_list[i].type) {
@@ -504,6 +503,20 @@ v4l2sl_get_config_attributes(VADriverContextP ctx,
             break;
         case VAConfigAttribDecSliceMode:
             attrib_list[i].value = VA_DEC_SLICE_MODE_NORMAL;
+            break;
+        case VAConfigAttribRateControl:
+            /* The stateful encoder does its own rate control in firmware; the
+             * modes it can honour are CBR and VBR. Reporting nothing makes
+             * clients (ffmpeg) refuse to open the encoder at all. */
+            attrib_list[i].value = (entrypoint == VAEntrypointEncSlice)
+                                       ? (VA_RC_CBR | VA_RC_VBR)
+                                       : VA_ATTRIB_NOT_SUPPORTED;
+            break;
+        case VAConfigAttribEncMaxRefFrames:
+            /* H.264 encode: one L0 reference, no L1 (our minimal encode does
+             * not emit B-frames). ffmpeg refuses to open the encoder when this
+             * reports zero. */
+            attrib_list[i].value = (entrypoint == VAEntrypointEncSlice) ? 1u : 0u;
             break;
         case VAConfigAttribEncPackedHeaders:
             attrib_list[i].value = 0;
@@ -1241,9 +1254,11 @@ v4l2sl_create_context(VADriverContextP ctx,
         goto fail;
     }
 
-    /* JPEG encode and VPP are stateful M2M — no request API. */
+    /* JPEG encode, H.264 encode and VPP are stateful M2M — no request API,
+     * and the encoder builds its queue per picture from the source surface. */
     if (context->codec == V4L2SL_CODEC_JPEG_ENC ||
-        context->codec == V4L2SL_CODEC_VPP) {
+        context->codec == V4L2SL_CODEC_VPP ||
+        context->codec == V4L2SL_CODEC_H264_ENC) {
         *context_id = ++driver_data->next_context_id;
         context->context_id = *context_id;
         context->next = driver_data->contexts;
@@ -1774,6 +1789,16 @@ v4l2sl_end_picture(VADriverContextP ctx,
     if (context->codec == V4L2SL_CODEC_JPEG_ENC) {
         va_status = v4l2sl_jpeg_encode(context, context->pending_buffers,
                                        context->num_pending_buffers);
+        context->current_surface->status =
+            (va_status == VA_STATUS_SUCCESS) ? VASurfaceReady : VASurfaceSkipped;
+        context->current_surface = NULL;
+        context->num_pending_buffers = 0;
+        pthread_mutex_unlock(&g_v4l2sl_lock);
+        return va_status;
+    }
+    if (context->codec == V4L2SL_CODEC_H264_ENC) {
+        va_status = v4l2sl_h264_enc_encode(context, context->pending_buffers,
+                                           context->num_pending_buffers);
         context->current_surface->status =
             (va_status == VA_STATUS_SUCCESS) ? VASurfaceReady : VASurfaceSkipped;
         context->current_surface = NULL;

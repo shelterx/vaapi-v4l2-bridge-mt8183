@@ -45,6 +45,7 @@ core_sources = files(
   'src/v4l2stateless_mpeg2.c',
   'src/v4l2stateless_format.c',
   'src/v4l2stateless_gbm.c',
+  'src/v4l2stateless_h264enc.c',
   'src/v4l2stateless_jpeg.c',
   'src/v4l2stateless_vpp.c',
   'src/v4l2stateless_mdp3.c',
