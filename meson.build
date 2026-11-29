@@ -181,3 +181,23 @@ expbuf_close_gpu = executable('expbuf_close_gpu',
   dependencies: [libva_dep, libva_drm_dep, libdrm_dep,
                  dependency('gbm'), dependency('egl'), dependency('glesv2')],
 )
+
+# Manual: surfaces created and vaTerminate called without destroying anything,
+# which is what a tab close looks like. Needs the decoder.
+va_leak_client = executable('va_leak_client',
+  files('tests/va_leak_client.c'),
+  dependencies: [libva_dep, libva_drm_dep],
+)
+
+# Manual: replicates Chromium's dma-buf import on a Wayland EGL display, which
+# is the path that decides whether our single-object export is importable.
+# Needs a Wayland display, so it is skipped without the dev package.
+wayland_client_dep = dependency('wayland-client', required: false)
+if wayland_client_dep.found()
+  wl_import_probe = executable('wl_import_probe',
+    files('tests/wl_import_probe.c'),
+    dependencies: [libva_dep, libva_drm_dep, libdrm_dep,
+                   dependency('gbm'), dependency('egl'), dependency('glesv2'),
+                   wayland_client_dep],
+  )
+endif
