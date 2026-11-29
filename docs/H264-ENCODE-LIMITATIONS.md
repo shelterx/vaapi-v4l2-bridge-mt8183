@@ -28,7 +28,7 @@ produce **byte-identical output**:
     V4L2_CID_MPEG_VIDEO_H264_MAX_QP = 26   vs   51
     (bitrate set per picture, or once before STREAMON - same result)
 
-Why, from the kernel source:
+From the kernel source:
 
 - The V4L2 controls store `bitrate`, `rc_frame`, `rc_mb` and `h264_max_qp` in
   `ctx->enc_params`, but `mtk_venc_set_param()` forwards only profile, level,
@@ -55,16 +55,22 @@ pictures:
 | 10 | 1493 KiB | 37.1 dB | 14.9 s |
 | 1 (per picture) | 9187 KiB | 38.8 dB | 19.5 s |
 
-Under `N=1` the encoder is forced into all-intra coding, which is what the old
-"good looking" sample encodes accidentally did.
+Under `N=1` the encoder is forced into all-intra coding, which is what the
+first "good looking" sample encodes accidentally did.
 
-## Limitation 2: throughput fits 720p60 or 1080p30, not 1080p60
+## Limitation 2: the SoC's encoder is specified at 1080p30
+
+MediaTek specifies MT8183 H.264 encode at 1920x1080 **up to 30 fps**, 
+and the kernel agrees - the encoder exposes
+`MTK_VENC_HD_MAX_W/H` = 1920x1088, an H.264 level ceiling of 4.2, a 40 Mbps
+bitrate ceiling and a default framerate of 30000/1001, with no 4K capability
+bit. Everything measured here sits at or above the rating.
 
 Realtime input (`ffmpeg -re`), 8-10 s, `-b:v 20M`:
 
 | mode | result |
 |---|---|
-| 1920x1080 @ 60 | 42 fps, **speed 0.69x** - falls behind |
+| 1920x1080 @ 60 | 42 fps, **speed 0.69x** - above the 30 fps rating, short of 60 |
 | 1280x720 @ 60 | 64 fps, speed 1.06x - holds |
 | 1920x1080 @ 30 | 32 fps, speed 1.06x - holds |
 
@@ -73,6 +79,11 @@ All three produced ~2.5 Mbps regardless of the requested 20 Mbps (limitation 1).
 For comparison, software x264 `ultrafast` does 84 fps at 1080p60 on this CPU -
 faster *and* better looking than the hardware at 1080p60. The hardware's value
 is the CPU it leaves free, which matters when something else needs those cores.
+
+So the usable modes are 720p60 (64 fps) and 1080p30 (32 fps) - the latter being
+exactly what the hardware is rated for, and 720p60 fitting because it is fewer
+pixels per frame. Wanting 1080p60 is wanting something this encoder does not
+have.
 
 ## Limitation 3: Chromium cannot feed it
 
@@ -103,7 +114,12 @@ Also note the feature gate: VA-API encode on Linux is off unless
   firmware decides slicing.
 - **H.264 only** for this path (VP8 encode exists in the driver but is a
   different, older firmware interface).
-- **Level capped at 4.2** (a V4L2 menu limit on this SoC).
+- **Level capped at 4.2** (a V4L2 menu limit on this SoC, matching the
+  1080p30-class rating).
+- **The driver assumes 30 fps** unless `VIDIOC_S_PARM` is set, and the bridge
+  does not set it. Harmless today - rate control is inert and no frames are
+  skipped (600 in, 600 out) - but the correct thing to fix if it ever works,
+  since a 60 fps feed would otherwise be budgeted as 30.
 
 ## What would have to change for more
 
@@ -112,11 +128,14 @@ Neither is the bridge's job; both are recorded so nobody re-derives them.
 - **Rate control**: forward `rc_frame`/`rc_mb`/`h264_max_qp` into
   `venc_enc_param`, and give the 32-bit VSI config QP fields (a firmware ABI
   change, not a driver tweak) -- or use the vendor MediaTek driver, which
-  exposes VBR/CQ and frame-level rate control.
+  exposes VBR/CQ and frame-level rate control. Upstream work in this area (the
+  2024 "h264 extend vsi" series) only adds `max_qp`/`min_qp` to the 34-bit
+  config, which MT8183 does not use, so there is no userspace route to it.
 - **Chromium**: either Mesa accepts NV12 with
   `VEA_READ_CAMERA_AND_CPU_READ_WRITE` in panfrost's gbm usage table, or
   Chromium uses `GPU_READ_CPU_READ_WRITE` on Linux as it already does on
-  Windows/macOS/Android.
+  Windows/macOS/Android. Searching turned up no flag, feature or upstream fix
+  that avoids it, so it is a real external blocker rather than our bug.
 
 ## When to use it
 
@@ -127,7 +146,5 @@ Neither is the bridge's job; both are recorded so nobody re-derives them.
 - **Use software x264** when quality or 1080p60 matters. It is faster than the
   hardware at 1080p60 and roughly 20 dB better at a comparable size.
 
-Detailed measurements, the kernel source references and the reproduction
-commands are in `H264-ENCODE.md`; the code is `src/v4l2stateless_h264enc.c` and
-`tests/test_h264enc_session.c` (which pins the session and queue behaviour
-without needing the VPU).
+The code is `src/v4l2stateless_h264enc.c` and `tests/test_h264enc_session.c` 
+(which pins the session and queue behaviour without needing the VPU).
