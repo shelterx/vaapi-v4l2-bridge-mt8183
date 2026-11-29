@@ -173,3 +173,11 @@ va_expbuf_hold = executable('va_expbuf_hold',
   dependencies: [libva_dep, libva_drm_dep, libdrm_dep,
                  dependency('gbm'), dependency('egl'), dependency('glesv2')],
 )
+
+# Manual: closes the EXPBUF fd while the GPU holds a duplicate reference, then
+# samples the held image. Needs the decoder exclusively, so it is not a test.
+expbuf_close_gpu = executable('expbuf_close_gpu',
+  files('tests/expbuf_close_gpu.c'),
+  dependencies: [libva_dep, libva_drm_dep, libdrm_dep,
+                 dependency('gbm'), dependency('egl'), dependency('glesv2')],
+)
