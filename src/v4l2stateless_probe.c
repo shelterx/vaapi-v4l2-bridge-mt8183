@@ -35,6 +35,7 @@ const char *v4l2sl_codec_name(enum v4l2sl_codec codec)
     case V4L2SL_CODEC_MPEG2:    return "MPEG-2";
     case V4L2SL_CODEC_JPEG_ENC: return "JPEG-enc";
     case V4L2SL_CODEC_VPP:      return "VPP";
+    case V4L2SL_CODEC_H264_ENC: return "H.264-enc";
     default:                    return "unknown";
     }
 }
@@ -58,6 +59,11 @@ int v4l2sl_codec_coded_fourcc(enum v4l2sl_codec codec, uint32_t *fourcc_out)
         return 0;
     case V4L2SL_CODEC_MPEG2:
         *fourcc_out = V4L2_PIX_FMT_MPEG2_SLICE;
+        return 0;
+    case V4L2SL_CODEC_H264_ENC:
+        /* The encoder takes the coded format on CAPTURE; this is what its
+         * messages print when a config cannot be created. */
+        *fourcc_out = V4L2_PIX_FMT_H264;
         return 0;
     default:
         return -1;
