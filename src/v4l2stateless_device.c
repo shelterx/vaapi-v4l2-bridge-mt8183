@@ -342,7 +342,7 @@ int v4l2sl_streamoff(int fd, enum v4l2_buf_type type)
 
 static void release_ctx_capture_surfaces(struct v4l2sl_context *ctx);
 static int v4l2sl_grow_capture_pool(struct v4l2sl_context *ctx);
-static void v4l2sl_unmap_capture_buffers(struct v4l2sl_context *ctx);
+void v4l2sl_unmap_capture_buffers(struct v4l2sl_context *ctx);
 static int v4l2sl_mmap_one_capture(struct v4l2sl_context *ctx, int index);
 
 static int reqbufs_zero(int fd, enum v4l2_buf_type type)
@@ -1146,7 +1146,7 @@ static void v4l2sl_unmap_one_capture_locked(struct v4l2sl_context *ctx, int i)
     ctx->capture_uv_ptr[i] = NULL;
 }
 
-static void v4l2sl_unmap_capture_buffers(struct v4l2sl_context *ctx)
+void v4l2sl_unmap_capture_buffers(struct v4l2sl_context *ctx)
 {
     int i;
 

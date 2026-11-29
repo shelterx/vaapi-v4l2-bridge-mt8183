@@ -767,6 +767,10 @@ VAStatus v4l2sl_mpeg2_translate(struct v4l2sl_context *ctx,
 /* Drop the cached encoder session (formats, buffers, mappings, fd). No-op if
  * the context never encoded. Call before freeing the context. */
 void v4l2sl_h264_enc_teardown(struct v4l2sl_context *ctx);
+/* Free the per-capture-buffer mappings a context allocated on demand. Called
+ * by vaDestroyContext; tests that build a context by hand must call it too, or
+ * LeakSanitizer reports those arrays. */
+void v4l2sl_unmap_capture_buffers(struct v4l2sl_context *ctx);
 VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
                                 struct v4l2sl_buffer **buffers,
                                 int num_buffers);

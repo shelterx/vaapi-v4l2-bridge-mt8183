@@ -697,5 +697,10 @@ int main(void)
     test_vp8_translate_recapture();
     test_mpeg2_translate_recapture();
     test_translate_missing_params();
+    /* A context built by hand never runs vaDestroyContext, so free what the
+     * driver allocated on demand for the capture slots (LeakSanitizer). */
+    if (g_ctx)
+        v4l2sl_unmap_capture_buffers(g_ctx);
+
     return g_fail ? 1 : 0;
 }
