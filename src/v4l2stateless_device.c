@@ -457,8 +457,9 @@ static void release_ctx_capture_surfaces(struct v4l2sl_context *ctx)
 
         if (!s || s->capture_owner != ctx)
             continue;
-        /* Keep the create-time memfd. Closing a V4L2 EXPBUF fd while the
-         * GPU still holds a dup hangs the RK3588 CMA pool. */
+        /* Keep the create-time memfd: a client that derived an image from
+         * this surface holds a borrow on that mapping. Closing an EXPBUF fd
+         * while the GPU holds a duplicate reference is safe. */
         s->buf_index = -1;
         s->cap_view = NULL;
     }

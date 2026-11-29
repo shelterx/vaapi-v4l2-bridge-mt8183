@@ -937,6 +937,8 @@ v4l2sl_create_surfaces2(VADriverContextP ctx,
             fourcc = attrib_list[i].value.value.i;
     }
 
+    /* I420 and the RGB fourccs are accepted and backed as NV12: same size, and
+     * the export reports NV12, so the client is told what it actually got. */
     if (fourcc != VA_FOURCC_NV12 && fourcc != VA_FOURCC_P010 &&
         fourcc != VA_FOURCC_YUY2 && fourcc != VA_FOURCC_Y210 &&
         fourcc != VA_FOURCC_I420 &&

@@ -1,8 +1,8 @@
 /*
  * wl_import_probe — replicate Chrome's dmabuf import on a WAYLAND-platform
- * EGL display (what ANGLE uses under ozone-wayland), versus the GBM-platform
- * display that gbm_probe uses. Isolates whether Mesa's Wayland platform
- * accepts the bridge's single-object NV12 export.
+ * EGL display (what ANGLE uses under ozone-wayland), versus a GBM-platform
+ * display. Isolates whether Mesa's Wayland platform accepts the bridge's
+ * single-object NV12 export.
  *
  * Allocates the shipping-shape bo (R8 w x h*3/2, Y@0 UV@stride*h), then
  * tries on the Wayland display:

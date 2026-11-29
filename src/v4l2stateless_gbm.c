@@ -18,10 +18,10 @@
  *
  * Platform notes:
  *   - The bo is R8 geometry with h + ceil(h/2) rows and the NV12 planes
- *     live at byte offsets, because the render node refuses multiplanar
- *     YUV gbm bos (tests/gbm_probe.c; that probe ran on the RK3588 box
- *     with panthor/Mesa 26.0.8, and the R8 shape is what real Chromium
- *     playback uses on this Mali-G72 box).
+ *     live at byte offsets, because multiplanar YUV gbm bos are not
+ *     importable here: on the RK3588 render node they were refused, and on
+ *     Mali-G72 a single-object Y_UV import samples zero chroma. The R8
+ *     shape is what real Chromium playback uses on this hw.
  *   - Never hand out a GR88-only image as the primary shape: Mesa
  *     per-plane GR88 dmabuf import samples black.
  */

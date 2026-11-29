@@ -10,7 +10,7 @@
  *      requires (num_objects == 1, fourcc NV12)
  *   3. imports the dma-buf through real EGL: plane0 as an R8 image at
  *      offset[0], plane1 as an R8 image at offset[1] (Mesa's per-plane
- *      GR88 import is broken on this box — R8 at offset reads the same
+ *      GR88 import is broken on this hw — R8 at offset reads the same
  *      bytes), renders each into an FBO and glReadPixels them back
  *   4. requires byte-exact equality with the vaGetImage reference
  *
