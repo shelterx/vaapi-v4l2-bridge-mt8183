@@ -330,12 +330,18 @@ static void detile_planes_to(const uint8_t *ysrc, const uint8_t *usrc,
 static double g_last_wait_ms;
 static double g_last_job_wall_ms;
 static double g_last_job_cpu_ms;
+/* The worker writes these, the profiling path reads them from another thread;
+ * plain doubles there are a real data race (TSan flags it in
+ * async_detile_main). Cheap to guard, and this is not a hot path. */
+static pthread_mutex_t g_jobstat_lock = PTHREAD_MUTEX_INITIALIZER;
 
 double v4l2sl_gbm_detile_last_wait_ms(void) { return g_last_wait_ms; }
 void v4l2sl_gbm_detile_last_job(double *wall_ms, double *cpu_ms)
 {
+    pthread_mutex_lock(&g_jobstat_lock);
     *wall_ms = g_last_job_wall_ms;
     *cpu_ms = g_last_job_cpu_ms;
+    pthread_mutex_unlock(&g_jobstat_lock);
 }
 
 /* Default ON: measured on MT8183 at 1080p60, overlapping the de-tile with
@@ -406,8 +412,10 @@ static void *async_detile_main(void *arg)
     clock_gettime(CLOCK_MONOTONIC, &w1);
     wall = ts_ms(&w0, &w1);
     cpu = ts_ms(&c0, &c1);
+    pthread_mutex_lock(&g_jobstat_lock);
     g_last_job_wall_ms = wall;
     g_last_job_cpu_ms = cpu;
+    pthread_mutex_unlock(&g_jobstat_lock);
     /* Both hardware jobs are expected to take ~5-10 ms; only flag real
      * outliers. */
     if (wall > (a->hw ? 20.0 : 8.0) && getenv("V4L2SL_PROFILE"))
