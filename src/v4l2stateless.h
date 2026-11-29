@@ -47,6 +47,9 @@ enum v4l2sl_codec {
     V4L2SL_CODEC_MPEG2,
     V4L2SL_CODEC_JPEG_ENC,
     V4L2SL_CODEC_VPP,
+    /* Appended: arrays are sized with V4L2SL_CODEC_VPP + 1 on purpose, so new
+     * entries go after it and only the code that needs them grows. */
+    V4L2SL_CODEC_H264_ENC,
 };
 
 /* Per-config state */
@@ -412,6 +415,7 @@ struct v4l2sl_driver_data {
     char dev_mpeg2[64];
     char dev_jpeg_enc[64];
     char dev_vpp[64];
+    char dev_h264_enc[64];   /* stateful H.264 encoder (coded CAPTURE) */
 };
 
 /* Bounds-checked surface lookup. Every surfaces[id] access must go through

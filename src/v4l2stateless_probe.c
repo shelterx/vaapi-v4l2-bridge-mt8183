@@ -473,7 +473,8 @@ static int probe_read_boot_id(char *out, unsigned len)
 
 static int probe_cache_load(const char *path, const char *boot,
                             char *h264, char *hevc, char *av1, char *vp8,
-                            char *mpeg2, char *jpeg, char *vpp, unsigned len)
+                            char *mpeg2, char *jpeg, char *vpp, char *h264enc,
+                            unsigned len)
 {
     char line[160];
     char *val;
@@ -486,7 +487,9 @@ static int probe_cache_load(const char *path, const char *boot,
         return -1;
     }
     line[strcspn(line, "\r\n")] = 0;
-    if (strncmp(line, "boot ", 5) != 0 || strcmp(line + 5, boot) != 0) {
+    /* "probe2" invalidates caches written before the encoder field existed:
+     * an old entry has no h264enc line and would read as "no encoder". */
+    if (strncmp(line, "probe2 boot ", 12) != 0 || strcmp(line + 12, boot) != 0) {
         fclose(f);
         return -1;
     }
@@ -511,6 +514,8 @@ static int probe_cache_load(const char *path, const char *boot,
             copy_path(jpeg, len, val);
         else if (!strcmp(line, "vpp"))
             copy_path(vpp, len, val);
+        else if (!strcmp(line, "h264enc"))
+            copy_path(h264enc, len, val);
     }
     fclose(f);
     return 0;
@@ -520,7 +525,7 @@ static void probe_cache_store(const char *path, const char *boot,
                               const char *h264, const char *hevc,
                               const char *av1, const char *vp8,
                               const char *mpeg2, const char *jpeg,
-                              const char *vpp)
+                              const char *vpp, const char *h264enc)
 {
     char tmp[300];
     FILE *f;
@@ -529,9 +534,10 @@ static void probe_cache_store(const char *path, const char *boot,
     f = fopen(tmp, "w");
     if (!f)
         return;
-    fprintf(f, "boot %s\n", boot);
+    fprintf(f, "probe2 boot %s\n", boot);
     fprintf(f, "h264=%s\nhevc=%s\nav1=%s\nvp8=%s\nmpeg2=%s\njpeg=%s\nvpp=%s\n",
             h264, hevc, av1, vp8, mpeg2, jpeg, vpp);
+    fprintf(f, "h264enc=%s\n", h264enc);
     if (fclose(f) == 0)
         rename(tmp, path);
     else
@@ -561,7 +567,8 @@ static int node_is_de_tile_engine(const char *path)
  * capture nodes), plus the JPEG encoder and VPP m2m nodes. */
 static int scan_all_uncached(char *h264_out, char *hevc_out, char *av1_out,
                              char *vp8_out, char *mpeg2_out,
-                             char *jpeg_enc_out, char *vpp_out, unsigned out_len)
+                             char *jpeg_enc_out, char *vpp_out,
+                             char *h264_enc_out, unsigned out_len)
 {
     struct v4l2sl_node_fmts nodes[V4L2SL_PROBE_MAX_NODES];
     struct scan_node raw[V4L2SL_PROBE_MAX_NODES];
@@ -576,12 +583,20 @@ static int scan_all_uncached(char *h264_out, char *hevc_out, char *av1_out,
     if (mpeg2_out && out_len) mpeg2_out[0] = 0;
     if (jpeg_enc_out && out_len) jpeg_enc_out[0] = 0;
     if (vpp_out && out_len) vpp_out[0] = 0;
+    if (h264_enc_out && out_len) h264_enc_out[0] = 0;
 
     parse_disable_codecs(&dis);
     n_raw = scan_nodes(raw, V4L2SL_PROBE_MAX_NODES, &dis);
     for (i = 0; i < n_raw && n_nodes < V4L2SL_PROBE_MAX_NODES; i++) {
         if (raw[i].has_jpeg_cap && jpeg_enc_out && out_len && !jpeg_enc_out[0])
             copy_path(jpeg_enc_out, out_len, raw[i].path);
+        /* Encoder: coded CAPTURE (H264) with a raw OUTPUT side. The mirror of
+         * the decoder test, which looks for the coded format on OUTPUT. */
+        if (!raw[i].has_jpeg_cap && !node_has_coded_output(&raw[i]) &&
+            fourcc_in(raw[i].cap_fcc, (unsigned)raw[i].ncap,
+                      V4L2_PIX_FMT_H264) &&
+            h264_enc_out && out_len && !h264_enc_out[0])
+            copy_path(h264_enc_out, out_len, raw[i].path);
         if (raw[i].has_rotate && !raw[i].has_jpeg_cap &&
             !node_has_coded_output(&raw[i]) &&
             !node_is_de_tile_engine(raw[i].path) &&
@@ -621,18 +636,19 @@ static int cache_entry_ok(const char *p)
 
 static int cache_nodes_ok(const char *h264, const char *hevc, const char *av1,
                           const char *vp8, const char *mpeg2,
-                          const char *jpeg, const char *vpp)
+                          const char *jpeg, const char *vpp,
+                          const char *h264enc)
 {
     return cache_entry_ok(h264) && cache_entry_ok(hevc) &&
            cache_entry_ok(av1) && cache_entry_ok(vp8) &&
            cache_entry_ok(mpeg2) && cache_entry_ok(jpeg) &&
-           cache_entry_ok(vpp);
+           cache_entry_ok(vpp) && cache_entry_ok(h264enc);
 }
 
 int v4l2sl_scan_all_cached(char *h264_out, char *hevc_out, char *av1_out,
                            char *vp8_out, char *mpeg2_out,
                            char *jpeg_enc_out, char *vpp_out,
-                           unsigned out_len)
+                           char *h264_enc_out, unsigned out_len)
 {
     char path[280];
     char boot[64];
@@ -648,13 +664,15 @@ int v4l2sl_scan_all_cached(char *h264_out, char *hevc_out, char *av1_out,
     if (mpeg2_out && out_len) mpeg2_out[0] = 0;
     if (jpeg_enc_out && out_len) jpeg_enc_out[0] = 0;
     if (vpp_out && out_len) vpp_out[0] = 0;
+    if (h264_enc_out && out_len) h264_enc_out[0] = 0;
 
     if (!getenv("V4L2SL_PROBE_NOCACHE") &&
         probe_read_boot_id(boot, sizeof(boot)) == 0 &&
         probe_cache_load(path, boot, h264_out, hevc_out, av1_out, vp8_out,
-                         mpeg2_out, jpeg_enc_out, vpp_out, out_len) == 0) {
+                         mpeg2_out, jpeg_enc_out, vpp_out, h264_enc_out,
+                         out_len) == 0) {
         if (cache_nodes_ok(h264_out, hevc_out, av1_out, vp8_out, mpeg2_out,
-                           jpeg_enc_out, vpp_out)) {
+                           jpeg_enc_out, vpp_out, h264_enc_out)) {
             fprintf(stderr, "v4l2stateless: probe cache hit (%s)\n", path);
             apply_disable_codecs(&dis, h264_out, hevc_out, av1_out,
                                  vp8_out, mpeg2_out, jpeg_enc_out, vpp_out);
@@ -668,7 +686,7 @@ int v4l2sl_scan_all_cached(char *h264_out, char *hevc_out, char *av1_out,
                 "v4l2stateless: probe cache stale (missing node), rescanning\n");
 
     scan_all_uncached(h264_out, hevc_out, av1_out, vp8_out, mpeg2_out,
-                      jpeg_enc_out, vpp_out, out_len);
+                      jpeg_enc_out, vpp_out, h264_enc_out, out_len);
 
     if (probe_read_boot_id(boot, sizeof(boot)) == 0)
         probe_cache_store(path, boot,
@@ -678,7 +696,8 @@ int v4l2sl_scan_all_cached(char *h264_out, char *hevc_out, char *av1_out,
                           vp8_out && vp8_out[0] ? vp8_out : "",
                           mpeg2_out && mpeg2_out[0] ? mpeg2_out : "",
                           jpeg_enc_out && jpeg_enc_out[0] ? jpeg_enc_out : "",
-                          vpp_out && vpp_out[0] ? vpp_out : "");
+                          vpp_out && vpp_out[0] ? vpp_out : "",
+                          h264_enc_out && h264_enc_out[0] ? h264_enc_out : "");
 
     /* Blank after storing: the cache keeps the full result, the
      * restriction is per-process. */

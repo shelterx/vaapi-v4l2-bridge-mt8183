@@ -157,6 +157,7 @@ static const char *cached_device(struct v4l2sl_driver_data *dd, enum v4l2sl_code
     case V4L2SL_CODEC_MPEG2:    p = dd->dev_mpeg2;    break;
     case V4L2SL_CODEC_JPEG_ENC: p = dd->dev_jpeg_enc; break;
     case V4L2SL_CODEC_VPP:      p = dd->dev_vpp;      break;
+    case V4L2SL_CODEC_H264_ENC: p = dd->dev_h264_enc;  break;
     default: break;
     }
     return (p && p[0]) ? p : NULL;
@@ -429,12 +430,42 @@ v4l2sl_query_config_entrypoints(VADriverContextP ctx,
         }
     }
     if (supported && codec_for_profile(profile, &codec) == 0 &&
-        !cached_device(driver_data, codec))
-        supported = 0;
+        !cached_device(driver_data, codec)) {
+        /* The encoder is a separate node: a box with only that one still
+         * supports these profiles, for encoding. */
+        if (driver_data->dev_h264_enc[0] &&
+            (profile == VAProfileH264ConstrainedBaseline || profile == VAProfileH264Main ||
+             profile == VAProfileH264High))
+            supported = 1;
+        else
+            supported = 0;
+    }
 
     if (!supported) {
         *num_entrypoints = 0;
         return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+    }
+
+    /* Encode sits on the same H.264 profiles as decode: the stateful hardware
+     * encoder takes raw frames and returns a bitstream, so both entrypoints
+     * are reported and the client picks. */
+    if (profile == VAProfileH264ConstrainedBaseline || profile == VAProfileH264Main ||
+        profile == VAProfileH264High) {
+        int n = 0;
+
+        if (driver_data->dev_h264[0]) {
+            if (entrypoints)
+                entrypoints[n] = VAEntrypointVLD;
+            n++;
+        }
+        if (driver_data->dev_h264_enc[0]) {
+            if (entrypoints)
+                entrypoints[n] = VAEntrypointEncSlice;
+            n++;
+        }
+        if (num_entrypoints)
+            *num_entrypoints = n;
+        return n ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
     }
 
     VAEntrypoint ep = VAEntrypointVLD;
@@ -513,6 +544,7 @@ v4l2sl_create_config(VADriverContextP ctx,
 
     if (entrypoint != VAEntrypointVLD &&
         entrypoint != VAEntrypointEncPicture &&
+        entrypoint != VAEntrypointEncSlice &&
         entrypoint != VAEntrypointVideoProc)
         return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
 
@@ -522,6 +554,11 @@ v4l2sl_create_config(VADriverContextP ctx,
         codec = V4L2SL_CODEC_JPEG_ENC;
     if (entrypoint == VAEntrypointVideoProc)
         codec = V4L2SL_CODEC_VPP;
+    if (entrypoint == VAEntrypointEncSlice) {
+        if (codec != V4L2SL_CODEC_H264)
+            return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
+        codec = V4L2SL_CODEC_H264_ENC;
+    }
 
     device_path = cached_device(driver_data, codec);
     if (!device_path) {
@@ -2629,6 +2666,7 @@ v4l2sl_init(VADriverContextP ctx)
                            driver_data->dev_av1, driver_data->dev_vp8,
                            driver_data->dev_mpeg2,
                            driver_data->dev_jpeg_enc, driver_data->dev_vpp,
+                           driver_data->dev_h264_enc,
                            sizeof(driver_data->dev_h264));
     fprintf(stderr, "v4l2stateless: probe H.264  -> %s\n",
             driver_data->dev_h264[0] ? driver_data->dev_h264 : "(none)");
@@ -2644,6 +2682,9 @@ v4l2sl_init(VADriverContextP ctx)
             driver_data->dev_jpeg_enc[0] ? driver_data->dev_jpeg_enc : "(none)");
     fprintf(stderr, "v4l2stateless: probe VPP    -> %s\n",
             driver_data->dev_vpp[0] ? driver_data->dev_vpp : "(none)");
+    fprintf(stderr, "v4l2stateless: probe H.264e -> %s\n",
+            driver_data->dev_h264_enc[0] ? driver_data->dev_h264_enc
+                                         : "(none)");
 
     /* Set context limits. Chrome sizes vaQueryConfigAttributes from
      * vaMaxNumConfigAttributes() == max_attributes. */

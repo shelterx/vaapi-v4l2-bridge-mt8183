@@ -57,6 +57,6 @@ int v4l2sl_enum_capture_fourccs(int fd, uint32_t *out, unsigned max);
 int v4l2sl_scan_all_cached(char *h264_out, char *hevc_out, char *av1_out,
                            char *vp8_out, char *mpeg2_out,
                            char *jpeg_enc_out, char *vpp_out,
-                           unsigned out_len);
+                           char *h264_enc_out, unsigned out_len);
 
 #endif
