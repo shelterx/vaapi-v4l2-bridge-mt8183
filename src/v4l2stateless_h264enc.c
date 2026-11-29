@@ -178,6 +178,12 @@ static void enc_apply_controls(int fd, uint32_t bitrate, uint32_t gop,
     if (bitrate)
         enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE, (int)bitrate);
     enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, 40);
+    /* Join the parameter sets to the first frame (and to every IDR after it)
+     * instead of letting them appear once per session. The driver's default is
+     * SEPARATE, and with it a decoder that starts later - or a client that
+     * re-connects - has no SPS/PPS until the next STREAMON. */
+    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
+             V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
     enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, (int)gop);
     enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, (int)gop);
     if (level_idc)
@@ -207,6 +213,54 @@ void v4l2sl_h264_enc_teardown(struct v4l2sl_context *ctx)
     }
     memset(e, 0, sizeof(*e));
     e->fd = -1;
+}
+
+/* Walk the NAL start codes in a coded buffer: return the type of the first
+ * slice NAL (1 or 5), and optionally cache the SPS/PPS NAL units. The kernel's
+ * PREPEND_HEADER is one-shot and mainline has no REPEAT_SEQ_HEADER control, so
+ * re-emitting the parameter sets before every IDR is userspace work - exactly
+ * what Android's v4l2_codec2 HAL does when the driver lacks the capability. */
+static int enc_scan_nals(const uint8_t *buf, size_t len, uint8_t *hdr,
+                         size_t *hdr_len, size_t hdr_cap)
+{
+    size_t i = 0;
+    int first_slice = 0;
+
+    while (i + 4 < len) {
+        if (buf[i] || buf[i + 1] || buf[i + 2] != 1) {
+            i++;
+            continue;
+        }
+        size_t nal = i + 3;
+        int type = buf[nal] & 0x1f;
+        size_t next = nal + 1;
+
+        while (next + 3 < len &&
+               !(buf[next] == 0 && buf[next + 1] == 0 && buf[next + 2] == 1))
+            next++;
+        size_t end = (next + 3 < len) ? next : len;
+
+        if ((type == 7 || type == 8) && hdr && hdr_len &&
+            (*hdr_len + 3 + (end - nal)) <= hdr_cap) {
+            hdr[(*hdr_len)++] = 0;
+            hdr[(*hdr_len)++] = 0;
+            hdr[(*hdr_len)++] = 1;
+            memcpy(hdr + *hdr_len, buf + nal, end - nal);
+            *hdr_len += end - nal;
+        }
+        if ((type == 1 || type == 5) && !first_slice)
+            first_slice = type;
+        i = end;
+    }
+    return first_slice;
+}
+
+static int enc_first_nal_type(const uint8_t *buf, size_t len)
+{
+    for (size_t i = 0; i + 4 < len; i++)
+        if (!buf[i] && !buf[i + 1] && buf[i + 2] == 1)
+            return buf[i + 3] & 0x1f;
+    return 0;
 }
 
 VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
@@ -632,6 +686,29 @@ have_session:
         }
         if (!total)
             goto fail;
+        /* Re-emit the parameter sets before every IDR. Without this only the
+         * first frame of a session carries SPS/PPS, so anything that starts
+         * decoding at a later IDR - a reconnecting streaming client - cannot
+         * initialise. Nothing here changes the picture; it is a few dozen
+         * bytes per keyframe. */
+        {
+            struct v4l2sl_enc_session *e = &ctx->enc;
+            int first = enc_first_nal_type(seg->buf, total);
+            int slice = enc_scan_nals(seg->buf, total, NULL, NULL, 0);
+
+            if (!e->hdr_len) {
+                size_t hl = 0;
+
+                (void)enc_scan_nals(seg->buf, total, e->hdr, &hl,
+                                    sizeof(e->hdr));
+                e->hdr_len = hl;
+            } else if (slice == 5 && first != 7 && first != 8 &&
+                       total + e->hdr_len <= cap) {
+                memmove(seg->buf + e->hdr_len, seg->buf, total);
+                memcpy(seg->buf, e->hdr, e->hdr_len);
+                total += (uint32_t)e->hdr_len;
+            }
+        }
         seg->size = total;
         seg->bit_offset = 0;
         seg->status = 0;

@@ -283,6 +283,12 @@ struct v4l2sl_enc_session {
     uint32_t bitrate, gop, profile;
     int n_out, n_cap;
     unsigned frames;     /* pictures encoded in this session */
+    /* Parameter sets seen in this session, re-emitted before every IDR. The
+     * kernel's PREPEND_HEADER is one-shot and mainline has no
+     * REPEAT_SEQ_HEADER, so this is done here - the same way Android's
+     * v4l2_codec2 HAL does it. */
+    uint8_t  hdr[512];
+    size_t   hdr_len;
     void *om[2][4];      /* [index][plane] output mappings */
     size_t ol[2][4];
     void *cm[4];
