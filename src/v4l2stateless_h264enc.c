@@ -136,6 +136,31 @@ static int enc_has_slice(const uint8_t *p, int n)
     return 0;
 }
 
+void v4l2sl_h264_enc_teardown(struct v4l2sl_context *ctx)
+{
+    struct v4l2sl_enc_session *e = &ctx->enc;
+
+    if (!e->valid)
+        return;
+    if (e->fd >= 0) {
+        enum v4l2_buf_type t = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+
+        enc_xioctl(e->fd, VIDIOC_STREAMOFF, &t);
+        t = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        enc_xioctl(e->fd, VIDIOC_STREAMOFF, &t);
+        for (int i = 0; i < e->n_out; i++)
+            for (unsigned pl = 0; pl < 4; pl++)
+                if (e->ol[i][pl] && e->om[i][pl])
+                    munmap(e->om[i][pl], e->ol[i][pl]);
+        for (int i = 0; i < e->n_cap; i++)
+            if (e->cl[i] && e->cm[i])
+                munmap(e->cm[i], e->cl[i]);
+        close(e->fd);
+    }
+    memset(e, 0, sizeof(*e));
+    e->fd = -1;
+}
+
 VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
                                 struct v4l2sl_buffer **buffers, int num_buffers)
 {
@@ -226,11 +251,38 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
         fprintf(stderr, "v4l2stateless: h264enc: no encoder node\n");
         return VA_STATUS_ERROR_OPERATION_FAILED;
     }
-    fd = open(dd->dev_h264_enc, O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        fprintf(stderr, "v4l2stateless: h264enc open %s: %s\n",
-                dd->dev_h264_enc, strerror(errno));
-        return VA_STATUS_ERROR_OPERATION_FAILED;
+    {
+        struct v4l2sl_enc_session *e = &ctx->enc;
+        int cached = e->valid && e->w == w && e->h == h &&
+                     e->bitrate == bitrate && e->gop == intra_period &&
+                     e->profile == enc_profile((uint32_t)ctx->profile);
+
+        if (cached) {
+            fd = e->fd;
+            n_out = e->n_out;
+            n_cap = e->n_cap;
+            nplanes_out = e->planes;
+            stride = e->stride;
+            y_size = e->y_size;
+            uv_size = e->uv_size;
+            for (i = 0; i < n_out; i++)
+                for (unsigned pl = 0; pl < 4; pl++) {
+                    maps[0][i][pl] = e->om[i][pl];
+                    lens[0][i][pl] = e->ol[i][pl];
+                }
+            for (i = 0; i < n_cap; i++) {
+                maps[1][i][0] = e->cm[i];
+                lens[1][i][0] = e->cl[i];
+            }
+            goto have_session;
+        }
+        v4l2sl_h264_enc_teardown(ctx);
+        fd = open(dd->dev_h264_enc, O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            fprintf(stderr, "v4l2stateless: h264enc open %s: %s\n",
+                    dd->dev_h264_enc, strerror(errno));
+            return VA_STATUS_ERROR_OPERATION_FAILED;
+        }
     }
 
     memset(&cfmt, 0, sizeof(cfmt));
@@ -274,14 +326,7 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
         enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE, (int)bitrate);
     /* Bound the worst case: the driver default max QP is permissive enough to
      * produce visible blocking on motion at a sane bitrate. */
-    {
-        /* Temporary sweep knob: is the output QP-bound rather than
-         * rate-bound? V4L2SL_ENC_MAXQP=25|40|51. */
-        const char *q = getenv("V4L2SL_ENC_MAXQP");
-
-        enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_MAX_QP,
-                 q && q[0] ? atoi(q) : 40);
-    }
+    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, 40);
     intra_period = ctx->enc_gop ? ctx->enc_gop : 30;
     enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, (int)intra_period);
     enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, (int)intra_period);
@@ -358,6 +403,35 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
             goto out;
     }
 
+    /* Persist: the formats, mappings and fd live as long as the context. */
+    {
+        struct v4l2sl_enc_session *e = &ctx->enc;
+
+        e->fd = fd;
+        e->w = w;
+        e->h = h;
+        e->planes = nplanes_out;
+        e->stride = stride;
+        e->y_size = y_size;
+        e->uv_size = uv_size;
+        e->bitrate = bitrate;
+        e->gop = intra_period;
+        e->profile = enc_profile((uint32_t)ctx->profile);
+        e->n_out = n_out;
+        e->n_cap = n_cap;
+        for (i = 0; i < n_out; i++)
+            for (unsigned pl = 0; pl < 4; pl++) {
+                e->om[i][pl] = maps[0][i][pl];
+                e->ol[i][pl] = lens[0][i][pl];
+            }
+        for (i = 0; i < n_cap; i++) {
+            e->cm[i] = maps[1][i][0];
+            e->cl[i] = lens[1][i][0];
+        }
+        e->valid = 1;
+    }
+
+have_session:
     /* Fill the source frame. */
     {
         uint8_t *dst = maps[0][0][0];
@@ -489,23 +563,6 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
     }
 
 streamoff:
-    {
-        enum v4l2_buf_type t = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-
-        enc_xioctl(fd, VIDIOC_STREAMOFF, &t);
-        t = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-        enc_xioctl(fd, VIDIOC_STREAMOFF, &t);
-    }
 out:
-    for (i = 0; i < n_out; i++)
-        for (unsigned pl = 0; pl < MAX_PLANES; pl++)
-            if (lens[0][i][pl] && maps[0][i][pl] &&
-                maps[0][i][pl] != MAP_FAILED)
-                munmap(maps[0][i][pl], lens[0][i][pl]);
-    for (i = 0; i < n_cap; i++)
-        if (lens[1][i][0] && maps[1][i][0] && maps[1][i][0] != MAP_FAILED)
-            munmap(maps[1][i][0], lens[1][i][0]);
-    if (fd >= 0)
-        close(fd);
     return st;
 }

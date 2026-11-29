@@ -1400,6 +1400,7 @@ v4l2sl_destroy_context(VADriverContextP ctx, VAContextID context_id)
             *pp = context->next;
 
             v4l2sl_release_context_device(context);
+            v4l2sl_h264_enc_teardown(context);
             null_capture_owner(driver_data, context);
             free(context->device_path);
             free(context->render_targets);

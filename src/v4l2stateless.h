@@ -273,6 +273,21 @@ struct v4l2sl_async_detile {
     int recovered;
 };
 
+/* Cached stateful-encoder session: formats, buffers and mappings stay alive
+ * across pictures. Rebuilding them per frame costs a firmware bring-up at
+ * every STREAMON, which measured 40 ms of CPU per frame. */
+struct v4l2sl_enc_session {
+    int fd;
+    int valid;
+    unsigned w, h, planes, stride, y_size, uv_size;
+    uint32_t bitrate, gop, profile;
+    int n_out, n_cap;
+    void *om[2][4];      /* [index][plane] output mappings */
+    size_t ol[2][4];
+    void *cm[4];
+    size_t cl[4];
+};
+
 /* Per-context state (one decode session) */
 struct v4l2sl_context {
     VAContextID context_id;
@@ -349,6 +364,7 @@ struct v4l2sl_context {
      * rate control on the first picture only, and re-applying defaults every
      * frame would silently drop its bitrate. */
     uint32_t enc_bitrate, enc_gop;
+    struct v4l2sl_enc_session enc;
 
     /* Frame counter for V4L2 timestamps (DPB reference matching) */
     uint64_t frame_count;
@@ -748,6 +764,9 @@ VAStatus v4l2sl_mpeg2_translate(struct v4l2sl_context *ctx,
 
 /* JPEG encode / VPP */
 /* H.264 hardware encode: one picture in, one VACodedBufferSegment out. */
+/* Drop the cached encoder session (formats, buffers, mappings, fd). No-op if
+ * the context never encoded. Call before freeing the context. */
+void v4l2sl_h264_enc_teardown(struct v4l2sl_context *ctx);
 VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
                                 struct v4l2sl_buffer **buffers,
                                 int num_buffers);
