@@ -118,6 +118,14 @@ static int enc_ctrl(int fd, unsigned id, int val)
                 strerror(errno));
         return -1;
     }
+    if (getenv("V4L2SL_DEBUG")) {
+        struct v4l2_control rb = { .id = id };
+
+        if (enc_xioctl(fd, VIDIOC_G_CTRL, &rb) == 0 && rb.value != val)
+            fprintf(stderr,
+                    "v4l2stateless: h264enc ctrl 0x%x set %d reads %d\n", id,
+                    val, (int)rb.value);
+    }
     return 0;
 }
 
