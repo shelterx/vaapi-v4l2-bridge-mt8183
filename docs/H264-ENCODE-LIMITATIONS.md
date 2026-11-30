@@ -1,93 +1,77 @@
 # H.264 hardware encode on MT8183: what it can and cannot do
 
-Short version: the encoder works, costs almost no CPU, and is limited by its
-firmware to a fixed quality, roughly 1080p30 / 720p60. Nothing in the bridge is
-holding it back; the two real blockers live in MediaTek's firmware interface and
-in Mesa.
+Short version: the encoder works well. Its quality is competitive with software
+x264 at the same bitrate and it costs almost no CPU. What limits it is the
+SoC's rating - 1080p30 - and, for Chromium specifically, a Mesa buffer-usage
+gap that has nothing to do with the bridge.
 
 Measured on a 4 GB MT8183 (Cortex-A73/A53, Mali-G72) with kernel 7.3.5.
 
 ## What works
 
-| | result |
-|---|---|
-| ffmpeg round trip (`h264_vaapi`) | 600 frames of 1080p60 in 14.4 s, stream decodes cleanly |
-| CPU cost | ~2 ms per 1080p frame (software x264: 76-327 ms) |
-| Session reuse | one `STREAMON` for the whole stream; 19 s CPU vs 53 s when rebuilt per frame |
-| Chromium | finds the encoder, creates `EncSlice` configs, opens the node |
+10 s of 1080p60 from BigBuckBunny, PSNR against the source:
 
-So as a *valid* H.264 encoder it is fine, and as a way to avoid burning four
-cores it is excellent.
+| encoder | bitrate | size | PSNR | wall | CPU |
+|---|---|---|---|---|---|
+| **MT8183 VENC** | 6 Mbps | 7567 KiB | **47.4 dB** | **14.1 s** | **13.4 s** |
+| x264 veryfast | 6 Mbps (capped) | 6386 KiB | 46.7 dB | 17.0 s | 91.1 s |
 
-## Limitation 1: quality is fixed, bitrate is ignored
+Better quality at the same bitrate, faster wall clock, **6.8x less CPU**. The
+rate control is real: asking for 2 / 6 / 12 Mbps gives 2.4 / 4.9 / 6.5 Mbps with
+49 / 57 / 59 dB on an easy six-second section.
 
-The encoder picks its own quantiser and nothing we send changes it. All of these
-produce **byte-identical output**:
+## The one thing that has to be right: the frame rate
 
-    -b:v 200k   vs   -b:v 6M   vs   -b:v 20M
-    V4L2_CID_MPEG_VIDEO_H264_MAX_QP = 26   vs   51
-    (bitrate set per picture, or once before STREAMON - same result)
+This cost a full investigation, so it is written down properly.
 
-From the kernel source:
+The encoder divides its bitrate budget by the frame rate. The kernel driver's
+default is 30 fps (1001/30000), and **the bridge originally never set it**, so a
+60 fps stream was encoded as if it had 30 fps. The same `-b:v 6M` request then
+produced **0.6 Mbps instead of 6 Mbps** - a tenth of the bits, and a very blocky
+picture. That is what "the hardware encoder looks bad" turned out to be.
 
-- The V4L2 controls store `bitrate`, `rc_frame`, `rc_mb` and `h264_max_qp` in
-  `ctx->enc_params`, but `mtk_venc_set_param()` forwards only profile, level,
-  size, framerate, intra period, GOP size and **bitrate**.
-- The bitrate reaches the firmware's VSI config at `STREAMON`, and the firmware
-  ignores it. Runtime changes go through `VENC_SET_PARAM_ADJUST_BITRATE`, which
-  does not even update the VSI config.
-- QP bounds exist only in `venc_h264_vpu_config_ext`, which is selected by
-  `uses_34bit`. MT8183 sets `uses_ext` but not `uses_34bit`, so it uses the
-  plain config struct - which has no QP fields at all.
+The fix is one ioctl, `VIDIOC_S_PARM`, filled in from the client's
+`VAEncMiscParameterTypeFrameRate` (see `enc_apply_controls` in
+`src/v4l2stateless_h264enc.c`):
 
-What that means in practice: quality is whatever the firmware decides, so the
-picture looks blocky at anything below roughly 1 MB per 10 s of 1080p60.
+| frame rate set? | size (10 s) | PSNR |
+|---|---|---|
+| no (driver assumes 30) | 762 KiB | 30.5 dB |
+| yes, 60 fps | 7749 KiB | 47.4 dB |
 
-**The one dial that works** is restarting the session, because a fresh
-`STREAMON` begins at a lower QP. `V4L2SL_ENC_RESET_EVERY=N` does that every N
-pictures:
+A V4L2-only encoder needs the same call - `tools/v4l2_venc_stdin.c` shows the
+bare-device version. `V4L2SL_ENC_RESET_EVERY` remains as an A/B knob for the old
+"a fresh session starts at a lower QP" behaviour, but its default is now 0:
+with rate control working, restarting the session throws that state away
+(restarting every 15 pictures gives 2020 KiB / 37.1 dB instead of
+7749 KiB / 47.4 dB).
 
-| N | size (10 s) | PSNR vs source | wall |
-|---|---|---|---|
-| 0 (never) | 762 KiB | 30.5 dB | 14.1 s |
-| 30 | 947 KiB | 34.9 dB | 14.3 s |
-| **15 (default)** | 1218 KiB | 36.6 dB | 14.6 s |
-| 10 | 1493 KiB | 37.1 dB | 14.9 s |
-| 1 (per picture) | 9187 KiB | 38.8 dB | 19.5 s |
+Bitrate, GOP size, profile and level reach the firmware. `rc_frame`, `rc_mb` and
+`h264_max_qp` are stored in the driver and never forwarded
+(`mtk_venc_set_param()` copies a fixed field set into `venc_enc_param`), so QP
+bounds are not tunable - but with rate control working they are not needed.
 
-Under `N=1` the encoder is forced into all-intra coding, which is what the
-first "good looking" sample encodes accidentally did.
+## Limitation 1: the SoC's encoder is rated 1080p30
 
-## Limitation 2: the SoC's encoder is specified at 1080p30
+Not a defect: MediaTek specifies MT8183 H.264 encode at 1920x1080 **up to
+30 fps**, and the kernel agrees - `MTK_VENC_HD_MAX_W/H` = 1920x1088, an H.264
+level ceiling of 4.2, a 40 Mbps bitrate ceiling, default framerate 30000/1001,
+no 4K capability bit.
 
-MediaTek specifies MT8183 H.264 encode at 1920x1080 **up to 30 fps**, 
-and the kernel agrees - the encoder exposes
-`MTK_VENC_HD_MAX_W/H` = 1920x1088, an H.264 level ceiling of 4.2, a 40 Mbps
-bitrate ceiling and a default framerate of 30000/1001, with no 4K capability
-bit. Everything measured here sits at or above the rating.
-
-Realtime input (`ffmpeg -re`), 8-10 s, `-b:v 20M`:
+Measured with realtime input (`ffmpeg -re`), 8 s, `-b:v 20M`:
 
 | mode | result |
 |---|---|
-| 1920x1080 @ 60 | 42 fps, **speed 0.69x** - above the 30 fps rating, short of 60 |
+| 1920x1080 @ 60 | 43 fps, speed 0.72x - above the 30 fps rating, short of 60 |
 | 1280x720 @ 60 | 64 fps, speed 1.06x - holds |
 | 1920x1080 @ 30 | 32 fps, speed 1.06x - holds |
 
-All three produced ~2.5 Mbps regardless of the requested 20 Mbps (limitation 1).
+Usable modes are 720p60 and 1080p30. For real 1080p60, x264 does 84 fps on this
+CPU at ultrafast - at 76 ms of CPU per frame instead of 2 ms.
 
-For comparison, software x264 `ultrafast` does 84 fps at 1080p60 on this CPU -
-faster *and* better looking than the hardware at 1080p60. The hardware's value
-is the CPU it leaves free, which matters when something else needs those cores.
+## Limitation 2: Chromium cannot feed it
 
-So the usable modes are 720p60 (64 fps) and 1080p30 (32 fps) - the latter being
-exactly what the hardware is rated for, and 720p60 fitting because it is fewer
-pixels per frame. Wanting 1080p60 is wanting something this encoder does not
-have.
-
-## Limitation 3: Chromium cannot feed it
-
-Chromium does reach the encoder:
+Chromium reaches the encoder:
 
     H.264-enc config uses /dev/video5 (VA profile 13 rt=0x1)
     opened /dev/video5 (MT8183 video encoder)
@@ -95,56 +79,48 @@ Chromium does reach the encoder:
       Unable to create a mappable shared image.
     [OpenH264] ...                        <- falls back to software
 
-On Linux the input frames are requested with
-`gfx::BufferUsage::VEA_READ_CAMERA_AND_CPU_READ_WRITE` (the source comments
-that only Ozone/GBM can create it). That request goes to gbm, i.e. to Mesa's
-panfrost driver, which does not offer NV12 for that usage -- the same family as
-the `Cannot create bo with format=(Y_UV, 420, ...) usage=Scanout|...` message
+On Linux the adapter requests its input frames with
+`gfx::BufferUsage::VEA_READ_CAMERA_AND_CPU_READ_WRITE`, which only Ozone/GBM can
+create. That request goes to gbm, i.e. to Mesa's panfrost driver, which offers
+no NV12 for that usage - the same family as the
+`Cannot create bo with format=(Y_UV, 420, ...) usage=Scanout|...` message
 Chromium prints at startup. The VA driver is not involved: the allocation fails
-before a frame is submitted.
+before a frame is submitted. No flag, feature or Mesa fix for it was found.
 
-Also note the feature gate: VA-API encode on Linux is off unless
+Also worth knowing: VA-API encode on Linux is off unless
 `--enable-features=AcceleratedVideoEncoder` is passed.
 
 ## Other limits, by design
 
-- **8-bit 4:2:0 only.** The encoder's OUTPUT formats are NV12M/NV21M/YUV420M/
-  YVU420M. No 10-bit, no 4:2:2, so HDR and high-bitrate chroma are out.
-- **No B-frames**, and no per-slice control: the encoder is stateful, the
-  firmware decides slicing.
-- **H.264 only** for this path (VP8 encode exists in the driver but is a
-  different, older firmware interface).
-- **Level capped at 4.2** (a V4L2 menu limit on this SoC, matching the
-  1080p30-class rating).
-- **The driver assumes 30 fps** unless `VIDIOC_S_PARM` is set, and the bridge
-  does not set it. Harmless today - rate control is inert and no frames are
-  skipped (600 in, 600 out) - but the correct thing to fix if it ever works,
-  since a 60 fps feed would otherwise be budgeted as 30.
+- **8-bit 4:2:0 only** - the encoder takes NV12M/NV21M/YUV420M/YVU420M.
+- **No B-frames and no per-slice control** - the encoder is stateful and the
+  firmware decides both. B-frames would only buy compression if latency were
+  free, which it is not for streaming.
+- **H.264 only** on this path.
+- **Level capped at 4.2** (a V4L2 menu limit on this SoC).
 
 ## What would have to change for more
 
-Neither is the bridge's job; both are recorded so nobody re-derives them.
-
-- **Rate control**: forward `rc_frame`/`rc_mb`/`h264_max_qp` into
-  `venc_enc_param`, and give the 32-bit VSI config QP fields (a firmware ABI
-  change, not a driver tweak) -- or use the vendor MediaTek driver, which
-  exposes VBR/CQ and frame-level rate control. Upstream work in this area (the
-  2024 "h264 extend vsi" series) only adds `max_qp`/`min_qp` to the 34-bit
-  config, which MT8183 does not use, so there is no userspace route to it.
-- **Chromium**: either Mesa accepts NV12 with
-  `VEA_READ_CAMERA_AND_CPU_READ_WRITE` in panfrost's gbm usage table, or
-  Chromium uses `GPU_READ_CPU_READ_WRITE` on Linux as it already does on
-  Windows/macOS/Android. Searching turned up no flag, feature or upstream fix
-  that avoids it, so it is a real external blocker rather than our bug.
+- **4K or 1080p60**: different silicon. The driver exposes 4K for MT8192/MT8195
+  through a capability bit MT8183 does not have.
+- **QP bounds / VBR**: forward `rc_frame`/`rc_mb`/`h264_max_qp` into
+  `venc_enc_param` and give the 32-bit VSI config QP fields. Upstream work here
+  (the 2024 "h264 extend vsi" series) only adds `max_qp`/`min_qp` to the 34-bit
+  config, which MT8183 does not use. With CBR working this is a refinement, not
+  a fix.
+- **Chromium**: Mesa accepting NV12 with `VEA_READ_CAMERA_AND_CPU_READ_WRITE`,
+  or Chromium using `GPU_READ_CPU_READ_WRITE` on Linux as it does on
+  Windows/macOS/Android.
 
 ## When to use it
 
-- **Use the hardware encoder** for 720p60 or 1080p30 capture, streaming to a
-  local client, or anything where the CPU matters more than the picture.
-  `V4L2SL_ENC_RESET_EVERY=15` (default) is a good starting point; drop it to 10
-  if you want more quality and can afford ~1.5 MB per 10 s.
-- **Use software x264** when quality or 1080p60 matters. It is faster than the
-  hardware at 1080p60 and roughly 20 dB better at a comparable size.
+- **Use the hardware encoder** for 720p60 or 1080p30 - streaming, screen
+  capture, anything CPU-sensitive. At equal bitrate it beats x264 veryfast in
+  both quality and speed, for 7x less CPU.
+- **Use software x264** only when you need 1080p60 or more than 8-bit.
 
-The code is `src/v4l2stateless_h264enc.c` and `tests/test_h264enc_session.c` 
-(which pins the session and queue behaviour without needing the VPU).
+Detailed measurements and kernel source references are in `H264-ENCODE.md`. The
+code is `src/v4l2stateless_h264enc.c`; `tests/test_h264enc_session.c` pins the
+session and queue behaviour without the VPU, and `tools/v4l2_venc_stdin.c`
+encodes a raw NV12 stream through the device with no libva at all - useful for
+comparing the VA layer against the bare device.
