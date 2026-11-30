@@ -165,29 +165,49 @@ static void enc_discard_setup(int fd, void *maps[2][ENC_NBUFS][MAX_PLANES],
  * client's per-frame rate-control updates (ffmpeg sends one per frame) have to
  * reach the encoder, or it keeps coding at whatever the first frame left it
  * with. */
-static void enc_apply_controls(int fd, uint32_t bitrate, uint32_t gop,
+static void enc_apply_controls(struct v4l2sl_context *ctx, int fd,
+                               uint32_t bitrate, uint32_t gop,
                                uint32_t profile, int level_idc)
 {
-    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_PROFILE, (int)profile);
+    struct v4l2sl_enc_session *e = &ctx->enc;
+
+    /* Unchanged values are not rewritten: a persistent session would otherwise
+     * issue seven S_CTRLs per picture, and each one also makes the driver send
+     * an ADJUST_* message to the firmware for that frame. */
+    if (e->c_profile != profile) {
+        enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_PROFILE, (int)profile);
+        e->c_profile = profile;
+    }
     /* Frame-level rate control has to be switched on explicitly: without it
      * the encoder keeps its default QP and the bitrate request quietly does
      * nothing. */
     enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1);
     enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
              V4L2_MPEG_VIDEO_BITRATE_MODE_CBR);
-    if (bitrate)
+    if (bitrate && e->c_bitrate != bitrate) {
         enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE, (int)bitrate);
+        e->c_bitrate = bitrate;
+    }
     enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, 40);
     /* Join the parameter sets to the first frame (and to every IDR after it)
      * instead of letting them appear once per session. The driver's default is
      * SEPARATE, and with it a decoder that starts later - or a client that
      * re-connects - has no SPS/PPS until the next STREAMON. */
-    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
-             V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
-    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, (int)gop);
-    enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, (int)gop);
-    if (level_idc)
-        enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL, (int)enc_level((uint8_t)level_idc));
+    if (e->c_hdr_mode != 1) {
+        enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
+                 V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
+        e->c_hdr_mode = 1;
+    }
+    if (e->c_gop != gop) {
+        enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, (int)gop);
+        enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, (int)gop);
+        e->c_gop = gop;
+    }
+    if (level_idc && e->c_level != (uint32_t)level_idc) {
+        enc_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL,
+                 (int)enc_level((uint8_t)level_idc));
+        e->c_level = (uint32_t)level_idc;
+    }
 }
 
 void v4l2sl_h264_enc_teardown(struct v4l2sl_context *ctx)
@@ -443,7 +463,7 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
         goto fail;
     }
 
-    enc_apply_controls(fd, bitrate, intra_period,
+    enc_apply_controls(ctx, fd, bitrate, intra_period,
                        enc_profile((uint32_t)ctx->profile),
                        seq ? (int)seq->level_idc : 0);
     if (getenv("V4L2SL_DEBUG"))
@@ -548,7 +568,7 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
     }
 
 have_session:
-    enc_apply_controls(fd, bitrate, intra_period,
+    enc_apply_controls(ctx, fd, bitrate, intra_period,
                        enc_profile((uint32_t)ctx->profile),
                        seq ? (int)seq->level_idc : 0);
 

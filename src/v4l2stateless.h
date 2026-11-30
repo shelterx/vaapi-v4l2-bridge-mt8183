@@ -289,6 +289,12 @@ struct v4l2sl_enc_session {
      * v4l2_codec2 HAL does it. */
     uint8_t  hdr[512];
     size_t   hdr_len;
+    /* Last values written to the encoder controls. Most of them have no
+     * effect anyway (no rate-control fields reach the firmware), and each
+     * S_CTRL also makes the kernel send an ADJUST_* IPI message per picture,
+     * so only write what changed. Zeroed on teardown, which re-applies all. */
+    uint32_t c_bitrate, c_gop, c_profile, c_level;
+    int      c_hdr_mode;
     void *om[2][4];      /* [index][plane] output mappings */
     size_t ol[2][4];
     void *cm[4];
