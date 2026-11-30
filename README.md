@@ -58,7 +58,7 @@ vainfo: Supported profile and entrypoints
 
 ## Application configuration
 
-##### **REQUIRED environment variable**:
+**REQUIRED environment variable**:
 
 Every VA-API client must load **this** driver, not `panfrost_drv_video.so`:
 
@@ -77,30 +77,32 @@ and/or `~/.profile`.
 
 **NOTE**: Different desktop environments uses different config files, so be sure to set the env variable correct for those.
 
-##### Wayland
+### Wayland
 
-**KDE/Gnome**:
-KWin/Mutter seems to inferfere with the compositing somehow on panfrost causing  stutter in the web browsers and some apps, it seems to be unrelated to tbe v4l2 bridge.
+**KDE/Gnome**:  
+KWin/Mutter seems to interfere with the compositing somehow on panfrost causing stutter in the web browsers and some apps, it seems to be unrelated to the v4l2 bridge.
 
 [Wayfire](https://github.com/wayfirewm/wayfire) or [labwc](https://github.com/labwc/labwc) does not seem to have this issue, so use those or test which DE/Compositor that works best for you.
 
 An easy way to test if you have stutter is to run the [VSync Tester](https://www.vsynctester.com/) in a browser.
 
-**Chromium**:
+**Chromium**:  
 No special configuration needed
 
-**Firefox**:
-Firefox seem to have performance issues in general, root cause not found yet. Use a chromium based browser if possible.
+**Firefox**:  
+Firefox **needs** `MOZ_DISABLE_RDD_SANDBOX=1` to be set.  
+Due to latency issues with the hardware de-tile path, for best performance, run Firefox with:  
+`MOZ_DISABLE_RDD_SANDBOX=1 V4L2SL_DETILE=gpu firefox`
 
-**mpv**:
+**mpv**:  
 Start mpv with the following args:
 `mpv --vo=dmabuf-wayland --hwdec=vaapi <file.mp4>`
 
-##### X11
+### X11
 
 Not supported. 
 
-## Optional settings
+## Other environment variables
 
 You normally do not need any of these.
 
@@ -108,12 +110,22 @@ You normally do not need any of these.
 # Use the CPU de-tile synchronously instead of in the background.
 V4L2SL_DETILE_ASYNC=0
 
-# Default: auto. One stream gets the MDP3 hardware de-tile when this box has
-# the m2m node, any further stream gets the GPU shader, and the CPU is the
-# last resort. If the MDP3 node is missing the first stream takes the GPU
-# instead of the CPU, and if MDP3 gives up mid-session (firmware that opens but
-# cannot run a job) that stream steps down to the GPU, not to the CPU.
-# Force one tier for every stream with =hw, =gpu or =sw.
+# Which engine de-tiles the decoder's tiled (MM21) output. Decoding itself is
+# always hardware. Force one tier for every stream with =hw, =gpu or =sw.
+#
+# auto (default): one stream gets the MDP3 hardware de-tile, any further
+#   stream gets the GPU shader, and the CPU is the last resort. If the MDP3
+#   node is missing the first stream takes the GPU instead of the CPU, and if
+#   MDP3 gives up mid-session (firmware that opens but cannot run a job) that
+#   stream steps down to the GPU, not to the CPU.
+# hw: MDP3. Offloads the pixel work, but has the highest per-frame latency
+#   (~10.6 ms at 1080p, mostly a per-frame firmware round-trip in the kernel)
+#   and the same CPU cost as gpu.
+# gpu: Uses gpu shader. Lowest latency of the three (~2 ms), CPU cost on par
+#   with hw, and it pipelines with the next decode. Best for clients that do
+#   sync per frame, e.g. Firefox.
+# sw: software de-tile on the CPU. More CPU (~2-4 ms per 1080p frame), latency
+#   between gpu and hw; still far better than decoding in software.
 V4L2SL_DETILE=auto
 
 # Print frame timings every 120 frames, or write them to a CSV file.
@@ -144,7 +156,7 @@ App (Chromium / Firefox)
 docs - implementation information  
 scripts - kept from the original project, cdp helpers etc.  
 src - the main source for vaapi-v4l2-bridge-mt8183  
-tests - tests from the original project  
+tests - various tests  
 tools - some tools/tests used for mt8183
 
 ## Original project
