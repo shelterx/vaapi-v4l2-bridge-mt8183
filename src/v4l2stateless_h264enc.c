@@ -167,9 +167,29 @@ static void enc_discard_setup(int fd, void *maps[2][ENC_NBUFS][MAX_PLANES],
  * with. */
 static void enc_apply_controls(struct v4l2sl_context *ctx, int fd,
                                uint32_t bitrate, uint32_t gop,
-                               uint32_t profile, int level_idc)
+                               uint32_t profile, int level_idc,
+                               uint32_t fps_num, uint32_t fps_den)
 {
     struct v4l2sl_enc_session *e = &ctx->enc;
+
+    /*
+     * The frame rate is not a cosmetic detail: the encoder's rate control
+     * divides its bitrate budget by it. Without VIDIOC_S_PARM the driver
+     * assumes 30 fps (1001/30000), and the same 6 Mbps request then produced
+     * 0.6 Mbps of output - a tenth of the bits, and the blocky picture that
+     * came with it. Setting it took the same encode to 7.3 MB / ~6 Mbps.
+     */
+    if (fps_num && fps_den && (e->c_fps_num != fps_num || e->c_fps_den != fps_den)) {
+        struct v4l2_streamparm parm = { 0 };
+
+        parm.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+        parm.parm.output.timeperframe.numerator = fps_den;
+        parm.parm.output.timeperframe.denominator = fps_num;
+        if (enc_xioctl(fd, VIDIOC_S_PARM, &parm) == 0) {
+            e->c_fps_num = fps_num;
+            e->c_fps_den = fps_den;
+        }
+    }
 
     /* Unchanged values are not rewritten: a persistent session would otherwise
      * issue seven S_CTRLs per picture, and each one also makes the driver send
@@ -290,6 +310,7 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
     VAEncPictureParameterBufferH264 *pic = NULL;
     VAEncSequenceParameterBufferH264 *seq = NULL;
     uint32_t bitrate = 0, intra_period = 0;
+    uint32_t fps_num = 0, fps_den = 0;
     struct v4l2sl_surface *src = ctx->current_surface;
     struct v4l2sl_buffer *coded;
     VACodedBufferSegment *seg;
@@ -324,6 +345,17 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
             break;
         case VAEncMiscParameterBufferType:
             m = buffers[i]->data;
+            if (m->type == VAEncMiscParameterTypeFrameRate) {
+                VAEncMiscParameterFrameRate *fr =
+                    (VAEncMiscParameterFrameRate *)m->data;
+
+                fps_num = fr->framerate & 0xffff;
+                fps_den = (fr->framerate >> 16) & 0xffff;
+                if (!fps_num || !fps_den) {
+                    fps_num = 0;
+                    fps_den = 0;
+                }
+            }
             if (m->type == VAEncMiscParameterTypeRateControl) {
                 VAEncMiscParameterRateControl *rc =
                     (VAEncMiscParameterRateControl *)m->data;
@@ -383,20 +415,20 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
     /*
      * V4L2SL_ENC_RESET_EVERY=N restarts the session every N pictures.
      *
-     * This firmware starts each session at a low QP and lets it drift up, and
-     * none of the rate-control knobs reach it (bitrate, max_qp and the GOP
-     * control are all inert - only the GOP value itself is honoured, which
-     * changes frame type, not quality). One picture per session was therefore
-     * much better looking: 9.2 MB/10 s and 38.8 dB against 762 KB and 30.5 dB
-     * for a persistent session. N=1 reproduces the old behaviour at ~2.8x the
-     * CPU, 0 (the default) keeps the session and the speed.
+     * Kept as an A/B knob, but the default is now 0: with the frame rate
+     * reaching the encoder (see enc_apply_controls) its rate control works, and
+     * restarting the session throws that state away. Measured on 10 s of
+     * 1080p60 at -b:v 6M: one session gives 7749 KiB / 47.4 dB, restarting
+     * every 15 pictures gives 2020 KiB / 37.1 dB. Before the frame rate was
+     * fixed the ordering was the other way round, because a fresh session
+     * started at a lower QP.
      */
     {
         const char *r = getenv("V4L2SL_ENC_RESET_EVERY");
         /* Default 15: measured +6 dB over never, for half a second per 10 s.
          * Set 0 to keep one session (fastest), 1 for one picture per session
          * (best quality, ~2.8x the CPU). */
-        int every = (r && r[0]) ? atoi(r) : 15;
+        int every = (r && r[0]) ? atoi(r) : 0;
 
         if (every > 0 && ctx->enc.valid && (int)ctx->enc.frames >= every)
             v4l2sl_h264_enc_teardown(ctx);
@@ -465,7 +497,7 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
 
     enc_apply_controls(ctx, fd, bitrate, intra_period,
                        enc_profile((uint32_t)ctx->profile),
-                       seq ? (int)seq->level_idc : 0);
+                       seq ? (int)seq->level_idc : 0, fps_num, fps_den);
     if (getenv("V4L2SL_DEBUG"))
         fprintf(stderr,
                 "v4l2stateless: h264enc %ux%u profile=%u bitrate=%u gop=%u "
@@ -570,7 +602,7 @@ VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
 have_session:
     enc_apply_controls(ctx, fd, bitrate, intra_period,
                        enc_profile((uint32_t)ctx->profile),
-                       seq ? (int)seq->level_idc : 0);
+                       seq ? (int)seq->level_idc : 0, fps_num, fps_den);
 
     /* Fill the source frame. */
     {

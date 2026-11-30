@@ -294,6 +294,7 @@ struct v4l2sl_enc_session {
      * S_CTRL also makes the kernel send an ADJUST_* IPI message per picture,
      * so only write what changed. Zeroed on teardown, which re-applies all. */
     uint32_t c_bitrate, c_gop, c_profile, c_level;
+    uint32_t c_fps_num, c_fps_den;
     int      c_hdr_mode;
     void *om[2][4];      /* [index][plane] output mappings */
     size_t ol[2][4];
