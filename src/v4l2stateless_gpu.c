@@ -125,7 +125,11 @@ struct dst_entry {
     GLuint tex;
     GLuint fbo;
 };
-#define DST_ENTRIES 16
+/* One entry per live surface: a Chromium context keeps up to
+ * V4L2SL_MAX_CAPTURE_BUFS surfaces rotating, and a smaller ring meant every
+ * frame missed - deleting and rebuilding an EGLImage, a texture and an FBO
+ * (including glCheckFramebufferStatus) instead of just binding it. */
+#define DST_ENTRIES V4L2SL_MAX_CAPTURE_BUFS
 
 /* Source plane images are per capture slot: the pool's dma-bufs are stable
  * for the pool's lifetime, and a per-frame EXPBUF just hands out a fresh fd
