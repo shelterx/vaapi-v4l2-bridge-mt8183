@@ -587,8 +587,19 @@ int v4l2sl_gbm_surface_detile_mm21(struct v4l2sl_surface *s,
      * which is never enforced at vaCreateSurfaces) must not read past it:
      * de-tile min(h,ah) rows and edge-fill the rest so the source read stays
      * in bounds and the bo has no unwritten band. */
-    uint32_t vis_h = h < ah ? h : ah;
     uint32_t uv = s ? (s->bo_uv_rows ? s->bo_uv_rows : h) : h;
+    uint32_t vis_h = h < ah ? h : ah;
+
+    /* ...and never more rows than the bo holds. A client that keeps a surface
+     * across a capture renegotiation can leave us with a bo built for the old,
+     * smaller geometry while the frame is the new, larger one (a video call
+     * that downscales and then upscales is the usual case). Writing vis_h rows
+     * there runs past the mapping - over the bo's own UV plane, or into
+     * whatever follows it, which with several streams is another stream's
+     * buffer. That shows up as a frame alternating between correct and
+     * corrupt. */
+    if (uv && vis_h > uv)
+        vis_h = uv;
 
     if (!s || !s->gbm_bo || !ysrc || !usrc)
         return -1;
@@ -606,14 +617,20 @@ int v4l2sl_gbm_surface_detile_mm21(struct v4l2sl_surface *s,
     }
     detile_planes_to(ysrc, usrc, dst, mstride,
                      dst + (size_t)mstride * uv, mstride, aw, vis_h);
-    if (vis_h > 0 && vis_h < h) {
-        /* Surface taller than the capture: repeat the last valid row into
-         * the extra luma/chroma rows (edge clamp) so nothing is left unwritten. */
+    /* Edge-fill only up to the rows this bo actually has: with vis_h clamped
+     * to the bo above, h can be larger than uv (a surface whose bo was built
+     * for an older, smaller geometry), and filling to h would write past the
+     * mapping - the same overflow the clamp is there to prevent. */
+    uint32_t fill_h = h < uv ? h : uv;
+
+    if (vis_h > 0 && vis_h < fill_h) {
+        /* Surface (or capture) taller than the frame: repeat the last valid
+         * row into the extra luma/chroma rows so nothing is left unwritten. */
         uint8_t *ylast = dst + (size_t)mstride * (vis_h - 1);
-        for (uint32_t y = vis_h; y < h; y++)
+        for (uint32_t y = vis_h; y < fill_h; y++)
             memcpy(dst + (size_t)mstride * y, ylast, w);
         uint8_t *ulast = dst + (size_t)mstride * (uv + (vis_h + 1) / 2 - 1);
-        for (uint32_t y = (vis_h + 1) / 2; y < (h + 1) / 2; y++)
+        for (uint32_t y = (vis_h + 1) / 2; y < (fill_h + 1) / 2; y++)
             memcpy(dst + (size_t)mstride * (uv + y), ulast, w);
     }
     gbm_bo_unmap(s->gbm_bo, map_data);
