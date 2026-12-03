@@ -33,6 +33,18 @@ static enum v4l2sl_detile_mode resolve(const char *mode,
 
 int main(void)
 {
+    /*
+     * The MDP3 claim is also arbitrated across processes through a lock file
+     * in $XDG_RUNTIME_DIR, so a browser that is playing video holds it and
+     * this test's first context would come up on the GPU instead. Use a
+     * private runtime dir: the test is about this process's ladder, not about
+     * what else is running on the box.
+     */
+    char rt[] = "/tmp/v4l2sl-test-XXXXXX";
+
+    if (mkdtemp(rt))
+        setenv("XDG_RUNTIME_DIR", rt, 1);
+
     struct v4l2sl_context *a = calloc(1, sizeof(*a));
     struct v4l2sl_context *b = calloc(1, sizeof(*b));
     struct v4l2sl_context *c = calloc(1, sizeof(*c));
