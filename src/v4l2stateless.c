@@ -1656,6 +1656,10 @@ v4l2sl_begin_picture(VADriverContextP ctx,
     context->current_surface = surface;
     context->current_surface_id = render_target;
     context->num_pending_buffers = 0;
+    /* A new picture starts from a clean status: a VASurfaceSkipped left by a
+     * corrupt frame must not survive into the next one, or end_picture's
+     * "keep Skipped" guard would hide a frame that decoded fine. */
+    surface->status = VASurfaceRendering;
 
     /* If this surface still holds a decoded capture buffer, return it to the
      * free pool — being re-targeted means its previous frame is obsolete
@@ -1884,8 +1888,13 @@ v4l2sl_end_picture(VADriverContextP ctx,
         return va_status;
     }
 
-    /* Mark surface as rendering (will become Ready after sync) */
-    context->current_surface->status = VASurfaceRendering;
+    /* Mark surface as rendering (will become Ready after sync) — unless the
+     * translate took the corrupt-frame skip path (-2) and marked this surface
+     * VASurfaceSkipped. Overwriting it here would discard the only signal a
+     * client gets that the frame is stale: the surface still holds the
+     * previous frame's pixels, because no pull_capture ran for it. */
+    if (context->current_surface->status != VASurfaceSkipped)
+        context->current_surface->status = VASurfaceRendering;
     context->current_surface = NULL;
     context->num_pending_buffers = 0;
 
@@ -1932,8 +1941,11 @@ v4l2sl_sync_surface(VADriverContextP ctx, VASurfaceID render_target)
     if (surface) {
         /* Decoding runs synchronously inside vaEndPicture (single request in
          * flight), so by the time the client syncs, the frame — if it decoded
-         * — is already attached to the surface as a capture-buffer DMA-BUF. */
-        surface->status = VASurfaceReady;
+         * — is already attached to the surface as a capture-buffer DMA-BUF.
+         * A skipped surface keeps its status: Ready would claim a frame that
+         * was never decoded (see v4l2sl_end_picture). */
+        if (surface->status != VASurfaceSkipped)
+            surface->status = VASurfaceReady;
     }
     pthread_mutex_unlock(&g_v4l2sl_lock);
     return surface ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_INVALID_SURFACE;
