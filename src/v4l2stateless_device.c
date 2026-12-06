@@ -1038,6 +1038,22 @@ int v4l2sl_ensure_capture(struct v4l2sl_context *ctx, int width, int height,
         int want_cap = ctx->codec == V4L2SL_CODEC_AV1 ?
                        V4L2SL_NUM_CAPTURE_BUFS_AV1 : V4L2SL_NUM_CAPTURE_BUFS;
 
+        /* V4L2SL_CAPTURE_BUFS=N overrides the starting pool size. Each buffer
+         * is a full capture plane (2 MB at 1080p), so on hardware short of
+         * memory the pool is worth measuring rather than assuming: 24 buffers
+         * is 48 MB per context, 12 is half that, and the pool grows on demand
+         * anyway. Clamped to what the arrays and the kernel allow. */
+        {
+            const char *e = getenv("V4L2SL_CAPTURE_BUFS");
+
+            if (e && e[0]) {
+                int n = atoi(e);
+
+                if (n >= 4 && n <= V4L2SL_MAX_CAPTURE_BUFS)
+                    want_cap = n;
+            }
+        }
+
         /* Every exported surface claims one capture slot (Chrome exports its
          * whole surface pool before the first picture, see
          * v4l2sl_claim_capture_for_export), so the queue has to cover that

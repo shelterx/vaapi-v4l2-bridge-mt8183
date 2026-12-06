@@ -131,8 +131,8 @@ int v4l2sl_find_media_path(const char *video_path, char *out, unsigned out_len)
  * driver already handles (vaCreateConfig fails with
  * VA_STATUS_ERROR_UNSUPPORTED_PROFILE). Besides skipping the probe itself,
  * a disabled mtk_jpeg node is never even opened: on kernels older than
- * 6.18.39 its release path fires a WARN_ON on close (upstream
- * b1845a227fda), and the open is what triggers it.
+ * 6.18.39 its release path fires a WARN_ON on close (fixed upstream),
+ * and the open is what triggers it.
  */
 struct v4l2sl_disable {
     int h264, hevc, av1, vp8, mpeg2, jpeg, vpp;

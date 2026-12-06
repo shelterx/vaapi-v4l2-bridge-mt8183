@@ -20,7 +20,7 @@
 /* Standard constants missing from the older system headers installed here
  * (libva 2.22.0 / older kernel). Values are the official upstream ones, not
  * vendor hacks: NV15/NV20 are mainline V4L2 fourccs, MM21 is the MT8183 tiled
- * capture, and VAProfileH264High422=40 is libva 2.23.0 (commit 0d1d351). The
+ * capture, and VAProfileH264High422=40 is libva 2.23.0. The
  * 10-bit / 4:2:2 paths are never exercised on the 8-bit MT8183 decoder, but
  * the code must still compile. */
 #ifndef V4L2_PIX_FMT_NV15

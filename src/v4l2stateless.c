@@ -80,7 +80,7 @@ static const VAProfile v4l2sl_profiles[] = {
     VAProfileHEVCMain10,
     /* AV1 re-advertised 2026-09-03: the original hang suspects are both
      * gone — the per-vaInitialize reopen storm was killed by the boot
-     * probe cache (27e8b7a), and the PSU that hard-hung the box under
+     * probe cache, and the PSU that hard-hung the box under
      * load was replaced. Translate path retained bit-exact history. */
     VAProfileAV1Profile0,
     VAProfileVP8Version0_3,
