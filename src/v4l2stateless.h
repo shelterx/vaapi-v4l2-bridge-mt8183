@@ -343,6 +343,14 @@ struct v4l2sl_context {
 
     /* Capture (decoded frame) buffer management */
     int capture_bufs_allocd;
+    /* Largest capture pool this context has ever held, as actually granted
+     * (not requested). Renegotiation rebuilds the queue from scratch, and
+     * rebuilding below this would free CMA only to re-acquire it a few frames
+     * later through CREATE_BUFS on the decode path - a sawtooth that gets
+     * deeper the smaller the starting pool, and a grow that fails there is a
+     * dead decoder (Chromium caches the entrypoint failure for the session).
+     * ensure_capture never rebuilds below it. */
+    int cap_pool_high_water;
     int streamed;         /* STREAMON done (HEVC defers it past SPS) */
     void *capture_buf_ptr[V4L2SL_MAX_CAPTURE_BUFS];
     uint32_t capture_buf_size;

@@ -958,6 +958,11 @@ int v4l2sl_ensure_capture(struct v4l2sl_context *ctx, int width, int height,
     release_ctx_capture_surfaces(ctx);
     v4l2sl_unmap_capture_buffers(ctx);
 
+    /* Remember the largest pool this context has held, before the queue is
+     * freed and the count is zeroed (see cap_pool_high_water). */
+    if (ctx->capture_bufs_allocd > ctx->cap_pool_high_water)
+        ctx->cap_pool_high_water = ctx->capture_bufs_allocd;
+
     if (ctx->capture_bufs_allocd > 0) {
         struct v4l2_requestbuffers req = { 0 };
         req.count = 0;
@@ -1042,7 +1047,9 @@ int v4l2sl_ensure_capture(struct v4l2sl_context *ctx, int width, int height,
          * is a full capture plane (2 MB at 1080p), so on hardware short of
          * memory the pool is worth measuring rather than assuming: 24 buffers
          * is 48 MB per context, 12 is half that, and the pool grows on demand
-         * anyway. Clamped to what the arrays and the kernel allow. */
+         * anyway. Clamped to what the arrays and the kernel allow.
+         * A floor, not a cap: a pool the context has already grown past is
+         * never shrunk back to it (cap_pool_high_water). */
         {
             const char *e = getenv("V4L2SL_CAPTURE_BUFS");
 
@@ -1068,6 +1075,16 @@ int v4l2sl_ensure_capture(struct v4l2sl_context *ctx, int width, int height,
                 need = V4L2SL_MAX_CAPTURE_BUFS;
             if (need > want_cap)
                 want_cap = need;
+        }
+        /* Never rebuild below the pool this context already held: shrinking
+         * a grown pool here would only re-grow it via CREATE_BUFS on the
+         * decode path a few frames later, and a grow that fails there is a
+         * dead decoder. V4L2SL_CAPTURE_BUFS is a floor, not a cap, for the
+         * same reason. */
+        if (ctx->cap_pool_high_water > want_cap) {
+            want_cap = ctx->cap_pool_high_water;
+            if (want_cap > V4L2SL_MAX_CAPTURE_BUFS)
+                want_cap = V4L2SL_MAX_CAPTURE_BUFS;
         }
         n_cap = v4l2sl_setup_capture_queue_count(ctx->v4l2_fd, width, height,
                                                  fourcc, want_cap);
@@ -2254,6 +2271,8 @@ static int v4l2sl_grow_capture_pool(struct v4l2sl_context *ctx)
         return 0;
     /* Record the new size first: the pool push rejects indices past it. */
     ctx->capture_bufs_allocd = (int)create.index + created;
+    if (ctx->capture_bufs_allocd > ctx->cap_pool_high_water)
+        ctx->cap_pool_high_water = ctx->capture_bufs_allocd;
     for (i = 0; i < created; i++)
         v4l2sl_cap_pool_push(ctx, (int)create.index + i);
     V4L2SL_LOG_LIMITED(&site_pool_grow,
