@@ -303,6 +303,49 @@ static int enc_first_nal_type(const uint8_t *buf, size_t len)
     return 0;
 }
 
+/* Drop filler-data NALs (type 12) from the assembled packet, in place.
+ *
+ * The MTK firmware pads pictures for CBR with a filler NAL that is a bare
+ * 0xff run and carries no rbsp_trailing_bits. That is invalid per spec:
+ * ffmpeg's decoder skips filler without syntax checks, but strict CBS
+ * consumers reject the whole packet over it (Sunshine's SPS read-back
+ * failed with "rbsp_stop_one_bit: bitstream ended" / "Failed to read unit
+ * 2 (type 12)" on exactly this). Filler carries no picture data and every
+ * decoder ignores it, so removing the NAL is lossless for playback and
+ * saves the padding bytes on the wire.
+ *
+ * Walks start codes the same way enc_scan_nals does; kept NALs are
+ * compacted down (out <= i always, so the memmove never overlaps forward). */
+static uint32_t enc_strip_filler(uint8_t *buf, uint32_t len)
+{
+    uint32_t out = 0, i = 0;
+
+    while (i + 4 < len) {
+        uint32_t nal, next, end;
+        int type;
+
+        if (buf[i] || buf[i + 1] || buf[i + 2] != 1) {
+            i++;
+            continue;
+        }
+        nal = i + 3;
+        type = buf[nal] & 0x1f;
+        next = nal + 1;
+        while (next + 3 < len &&
+               !(buf[next] == 0 && buf[next + 1] == 0 && buf[next + 2] == 1))
+            next++;
+        end = (next + 3 < len) ? next : len;
+
+        if (type != 12) {
+            if (out != i)
+                memmove(buf + out, buf + i, end - i);
+            out += end - i;
+        }
+        i = end;
+    }
+    return out;
+}
+
 VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
                                 struct v4l2sl_buffer **buffers, int num_buffers)
 {
@@ -736,6 +779,12 @@ have_session:
             if (got_slice)
                 break;
         }
+        if (!total)
+            goto fail;
+        /* The firmware's CBR filler is not spec-conformant (see
+         * enc_strip_filler); drop it before anything else looks at the
+         * packet, so the SPS cache below never sees it either. */
+        total = enc_strip_filler(seg->buf, total);
         if (!total)
             goto fail;
         /* Re-emit the parameter sets before every IDR. Without this only the

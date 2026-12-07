@@ -23,8 +23,16 @@
  *     parameter sets in their own buffer before the first picture's slice.
  *
  * Then it asserts: every picture succeeds, the session was set up once
- * (two REQBUFS, two STREAMON for five pictures), and an injected setup failure
- * does not leak the fd.
+ * (two REQBUFS, two STREAMON for five pictures), an injected setup failure
+ * does not leak the fd, and the firmware's filler-data padding is stripped
+ * from the packet.
+ *
+ * The filler case reproduces what the MTK firmware really emits: pictures
+ * are padded with a filler-data NAL (type 12) that is a bare 0xff run with
+ * no rbsp_trailing_bits. That is invalid per spec; ffmpeg's decoder skips
+ * filler without syntax checks, but strict CBS consumers (Sunshine's SPS
+ * read-back) reject the whole packet over it — "rbsp_stop_one_bit:
+ * bitstream ended" / "Failed to read unit 2 (type 12)".
  */
 #include <stdlib.h>
 #include <dirent.h>
@@ -63,6 +71,26 @@ static int g_failures;
 static unsigned char mem_out[4][2][1 << 16];
 static unsigned char mem_cap[4][1 << 14];
 
+/* What the assembled packets contained, counted by scan_packet(). */
+static int g_saw_filler, g_saw_sps, g_saw_idr;
+
+static void scan_packet(const uint8_t *buf, uint32_t len)
+{
+    for (uint32_t i = 0; i + 4 < len; i++) {
+        int type;
+
+        if (buf[i] || buf[i + 1] || buf[i + 2] != 1)
+            continue;
+        type = buf[i + 3] & 0x1f;
+        if (type == 12)
+            g_saw_filler++;
+        else if (type == 7)
+            g_saw_sps++;
+        else if (type == 5)
+            g_saw_idr++;
+    }
+}
+
 static int is_fake_fd(int fd)
 {
     struct stat st;
@@ -94,7 +122,16 @@ static void encode_if_ready(void)
             return;                    /* no free coded buffer: encoder stalls */
         for (int c = 0; c < q_cap.n && need; c++) {
             static const unsigned char sps[] = { 0, 0, 0, 1, 0x67, 0x4d, 0, 0x28 };
-            static const unsigned char idr[] = { 0, 0, 0, 1, 0x65, 0x88, 0x84 };
+            /* Picture buffer: the firmware's CBR filler (bare 0xff run, no
+             * trailing bits) followed by the IDR, as on the real device. */
+            static const unsigned char pic[] = {
+                0, 0, 0, 1, 0x0c,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0, 0, 0, 1, 0x65, 0x88, 0x84
+            };
 
             if (q_cap.state[c] != BUF_QUEUED)
                 continue;
@@ -102,8 +139,8 @@ static void encode_if_ready(void)
                 memcpy(mem_cap[c], sps, sizeof(sps));
                 q_cap.used[c] = (int)sizeof(sps);
             } else {
-                memcpy(mem_cap[c], idr, sizeof(idr));
-                q_cap.used[c] = (int)sizeof(idr);
+                memcpy(mem_cap[c], pic, sizeof(pic));
+                q_cap.used[c] = (int)sizeof(pic);
             }
             q_cap.state[c] = BUF_DONE;
             need--;
@@ -374,8 +411,12 @@ static int run_pictures(int n)
         ((VACodedBufferSegment *)coded->data)->size = 0;
         st = v4l2sl_h264_enc_encode(ctx, list, 1);
         if (st == VA_STATUS_SUCCESS &&
-            ((VACodedBufferSegment *)coded->data)->size > 0)
+            ((VACodedBufferSegment *)coded->data)->size > 0) {
+            VACodedBufferSegment *seg = coded->data;
+
+            scan_packet(seg->buf, seg->size);
             ok++;
+        }
     }
 
     /* The session belongs to the context now; drop it like vaDestroyContext. */
@@ -400,6 +441,8 @@ int main(void)
     expect(n_reqbufs == 2, "session-set-up-once (2 REQBUFS for 5 pictures)");
     expect(n_streamon == 2, "streamed-once (2 STREAMON for 5 pictures)");
     expect(n_pictures == 5, "encoder-saw-every-frame");
+    expect(!g_saw_filler, "filler-nals-stripped");
+    expect(g_saw_sps > 0 && g_saw_idr > 0, "picture-data-intact");
 
     printf("--- injected setup failure must not leak the fd\n");
     memset(&q_out, 0, sizeof(q_out));
