@@ -47,7 +47,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <unistd.h>
 
+#include <gbm.h>
 #include <linux/videodev2.h>
 
 #include "v4l2stateless.h"
@@ -431,6 +433,152 @@ static int run_pictures(int n)
     return ok;
 }
 
+/* --- client-rendered surface: pixels in the bo, memfd stale ---
+ *
+ * Sunshine's EGL path renders the captured frame through the exported
+ * bo; the bridge cannot see GL writes, so last_writer stays NONE and
+ * the memfd is still the zero-filled one from surface creation. The
+ * encoder must refresh the memfd from the bo — encoding the stale memfd
+ * is the solid-green picture this reproduces. Needs a render node;
+ * skips when there is none. */
+static void run_bo_source(void)
+{
+    struct v4l2sl_driver_data *dd = calloc(1, sizeof(*dd));
+    struct v4l2sl_context *ctx = calloc(1, sizeof(*ctx));
+    struct v4l2sl_surface *src = calloc(1, sizeof(*src));
+    struct v4l2sl_buffer *coded = calloc(1, sizeof(*coded));
+    struct v4l2sl_buffer *pic = calloc(1, sizeof(*pic));
+    struct v4l2sl_buffer *list[1];
+    VAEncPictureParameterBufferH264 pp;
+    struct gbm_device *gdev = NULL;
+    struct gbm_bo *bo = NULL;
+    uint8_t *bo_data;
+    void *bo_map_data = NULL;
+    uint32_t bo_stride = 0;
+    uint8_t want_y[64][64];
+    int drmfd = -1, memfd = -1, ok = 0, ymatch = 1, uvmatch = 1;
+    VAStatus st;
+
+    printf("--- client-rendered surface (bo holds the pixels)\n");
+    drmfd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    if (drmfd < 0) {
+        printf("SKIP bo-source (no /dev/dri/renderD128)\n");
+        goto out;
+    }
+    gdev = gbm_create_device(drmfd);
+    if (!gdev) {
+        printf("SKIP bo-source (gbm_create_device failed)\n");
+        goto out;
+    }
+    /* bo geometry as v4l2sl_gbm_surface_ensure builds it: R8 linear,
+     * Y rows then (h+1)/2 UV rows at bo_uv_rows. */
+    bo = gbm_bo_create(gdev, 64, 64 + 32, GBM_FORMAT_R8, GBM_BO_USE_LINEAR);
+    if (!bo) {
+        printf("SKIP bo-source (gbm_bo_create failed)\n");
+        goto out;
+    }
+    bo_stride = gbm_bo_get_stride_for_plane(bo, 0);
+
+    /* The pattern a client's GL write would leave: row-tagged luma and
+     * 0xc0 chroma — nothing the zero-filled memfd contains. */
+    bo_data = gbm_bo_map(bo, 0, 0, 64, 96, GBM_BO_TRANSFER_WRITE,
+                         &bo_stride, &bo_map_data);
+    if (!bo_data) {
+        printf("SKIP bo-source (gbm_bo_map failed)\n");
+        goto out;
+    }
+    for (int y = 0; y < 64; y++) {
+        memset(bo_data + (size_t)bo_stride * y, 0x10 + y, 64);
+        memset(want_y[y], 0x10 + y, 64);
+    }
+    memset(bo_data + (size_t)bo_stride * 64, 0xc0, 32 * bo_stride);
+    gbm_bo_unmap(bo, bo_map_data);
+    bo_map_data = NULL;
+
+    memfd = memfd_create("test-bo-source", MFD_CLOEXEC);
+    if (memfd < 0 || ftruncate(memfd, 64 * 64 * 3 / 2) < 0) {
+        printf("SKIP bo-source (memfd failed)\n");
+        goto out;
+    }
+
+    src->surface_id = 1;
+    src->width = 64;
+    src->height = 64;
+    src->format = VA_FOURCC_NV12;
+    src->status = VASurfaceReady;
+    src->buf_index = -1;
+    src->memfd_fd = memfd;
+    src->stride = 64;
+    src->aligned_h = 64;
+    src->cap_fourcc = V4L2_PIX_FMT_NV12;
+    src->gbm_bo = bo;
+    src->gbm_stride = bo_stride;
+    src->bo_uv_rows = 64;
+    src->gpu_fence_fd = -1;
+    /* last_writer stays NONE: the bridge never saw a write. */
+
+    snprintf(dd->dev_h264_enc, sizeof(dd->dev_h264_enc), "/dev/null");
+    ctx->driver_data = dd;
+    ctx->profile = VAProfileH264Main;
+    ctx->current_surface = src;
+
+    memset(&pp, 0, sizeof(pp));
+    coded->buffer_id = 7;
+    coded->type = VAEncCodedBufferType;
+    coded->size = 65536;
+    coded->data = calloc(1, sizeof(VACodedBufferSegment) + 65536);
+    if (!coded->data)
+        goto out;
+    ((VACodedBufferSegment *)coded->data)->buf =
+        (uint8_t *)coded->data + sizeof(VACodedBufferSegment);
+    pp.coded_buf = 7;
+    pic->buffer_id = 8;
+    pic->type = VAEncPictureParameterBufferType;
+    pic->data = &pp;
+    pic->next = coded;
+    ctx->buffers = pic;
+    list[0] = pic;
+
+    /* Poison the encoder's output buffers: anything in them afterwards
+     * was copied from whichever source the encoder picked. */
+    memset(mem_out, 0xaa, sizeof(mem_out));
+
+    st = v4l2sl_h264_enc_encode(ctx, list, 1);
+    if (st == VA_STATUS_SUCCESS &&
+        ((VACodedBufferSegment *)coded->data)->size > 0)
+        ok = 1;
+
+    v4l2sl_h264_enc_teardown(ctx);
+
+    expect(ok, "bo-source-encode-succeeds");
+    for (int y = 0; y < 64; y++)
+        if (memcmp(mem_out[0][0] + (size_t)y * 64, want_y[y], 64))
+            ymatch = 0;
+    for (int y = 0; y < 32; y++)
+        if (mem_out[0][1][(size_t)y * 64] != 0xc0)
+            uvmatch = 0;
+    expect(ymatch, "bo-source-luma-reaches-encoder");
+    expect(uvmatch, "bo-source-chroma-reaches-encoder");
+
+out:
+    if (bo_map_data)
+        gbm_bo_unmap(bo, bo_map_data);
+    if (bo)
+        gbm_bo_destroy(bo);
+    if (gdev)
+        gbm_device_destroy(gdev);
+    if (drmfd >= 0)
+        close(drmfd);
+    if (memfd >= 0)
+        close(memfd);
+    free(coded ? coded->data : NULL);
+    free(coded);
+    free(pic);
+    free(src);
+    free(ctx);
+    free(dd);
+}
+
 int main(void)
 {
     int fds_before, fds_after, ok;
@@ -458,6 +606,8 @@ int main(void)
     expect(ok == 0, "failed-setup-reports-failure");
     expect(fds_before > 0 && fds_after <= fds_before + 1,
            "failed-setup-does-not-leak");
+
+    run_bo_source();
 
     printf("%s\n", g_failures ? "FAILED" : "all checks passed");
     return g_failures ? 1 : 0;

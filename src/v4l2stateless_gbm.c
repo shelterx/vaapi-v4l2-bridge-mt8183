@@ -135,15 +135,13 @@ int v4l2sl_gbm_surface_upload(struct v4l2sl_surface *s, const void *src,
 /* Lazy memfd: refill the memfd snapshot (capture layout: Y@0,
  * UV@stride*aligned_h) from the bo (image layout: Y@0, UV@gbm_stride*h).
  * Only the visible rows/bytes are copied — padding is never read. */
-int v4l2sl_surface_ensure_memfd(struct v4l2sl_surface *s)
+static int memfd_refill_from_bo(struct v4l2sl_surface *s)
 {
     uint32_t sz, w, h, uvw;
     void *bo_map = NULL, *m;
     uint8_t *bo_data = NULL, *dst;
     uint32_t bo_stride = 0;
 
-    if (!s || !v4l2sl_memfd_stale(s) || !s->gbm_bo)
-        return 0;
     v4l2sl_gbm_detile_wait(s->capture_owner);   /* bo may still be written */
     v4l2sl_gpu_wait_surface(s); /* ... and the GPU may still be rendering it */
     if (s->memfd_fd < 0 || !s->stride || !s->aligned_h)
@@ -178,7 +176,32 @@ int v4l2sl_surface_ensure_memfd(struct v4l2sl_surface *s)
                bo_data + (size_t)bo_stride * (uv + y), uvw);
     gbm_bo_unmap(s->gbm_bo, bo_map);
     pthread_mutex_unlock(&g_bo_map_lock);
+    return 0;
+}
+
+int v4l2sl_surface_ensure_memfd(struct v4l2sl_surface *s)
+{
+    if (!s || !v4l2sl_memfd_stale(s) || !s->gbm_bo)
+        return 0;
+    if (memfd_refill_from_bo(s) < 0)
+        return -1;
     s->last_writer = V4L2SL_WRITER_MEMFD;
+    return 0;
+}
+
+/* Encode-path refresh: copy the bo's current pixels into the memfd
+ * snapshot but keep the bo authoritative — last_writer stays BO, so the
+ * next picture refreshes again. A client that renders through an
+ * exported bo (Sunshine's EGL path) leaves last_writer at NONE: the
+ * bridge cannot see GL writes, and the memfd is then the zero-filled
+ * one from surface creation — encoding it is a solid-green picture. */
+int v4l2sl_gbm_refresh_memfd(struct v4l2sl_surface *s)
+{
+    if (!s || !s->gbm_bo)
+        return -1;
+    if (memfd_refill_from_bo(s) < 0)
+        return -1;
+    s->last_writer = V4L2SL_WRITER_BO;
     return 0;
 }
 

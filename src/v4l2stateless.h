@@ -589,6 +589,13 @@ int v4l2sl_gbm_surface_ensure(struct v4l2sl_surface *s);
  * the GPU de-tiler hangs its EGLDisplay on, so the bos are importable. */
 struct gbm_device *v4l2sl_gbm_device_ref(void);
 int v4l2sl_gbm_surface_sync(struct v4l2sl_surface *s);
+/* Encode-path memfd refresh: copy the bo's current pixels into the memfd
+ * snapshot and keep the bo authoritative (last_writer stays BO, so the
+ * next picture refreshes again). For surfaces a client renders through:
+ * the bridge cannot see those GL writes, last_writer stays NONE, and the
+ * memfd would otherwise be the stale zero-filled one from surface
+ * creation — the solid-green encode picture. */
+int v4l2sl_gbm_refresh_memfd(struct v4l2sl_surface *s);
 int v4l2sl_gbm_surface_detile_mm21(struct v4l2sl_surface *s,
                                    const uint8_t *ysrc, const uint8_t *usrc,
                                    uint32_t aw, uint32_t ah);

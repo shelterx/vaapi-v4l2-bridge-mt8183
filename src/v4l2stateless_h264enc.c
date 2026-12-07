@@ -55,10 +55,20 @@ static struct v4l2sl_buffer *enc_buffer_by_id(struct v4l2sl_context *ctx,
 }
 
 /* Borrowed NV12 view of the source surface. Same rules as the JPEG encoder:
- * memfd mapping when the surface is bound to V4L2, else the CPU buffer. */
+ * memfd mapping when the surface is bound to V4L2, else the CPU buffer.
+ * A surface a client rendered through its exported bo is the exception:
+ * the bridge cannot see those GL writes, so refresh the memfd snapshot
+ * from the bo first — encoding the creation-time memfd (zeros) is the
+ * solid-green picture Sunshine saw. MEMFD/CPU writers own their backing. */
 static const uint8_t *enc_surface_nv12(struct v4l2sl_surface *s,
                                        uint32_t *stride, uint32_t *alh)
 {
+    if (s->gbm_bo && s->last_writer != V4L2SL_WRITER_MEMFD &&
+        s->last_writer != V4L2SL_WRITER_CPU) {
+        if (v4l2sl_gbm_refresh_memfd(s) < 0)
+            fprintf(stderr,
+                    "v4l2stateless: h264enc: bo->memfd refresh failed\n");
+    }
     if (s->memfd_fd >= 0 && s->stride && s->aligned_h) {
         size_t sz = v4l2sl_capture_plane_size(
             s->cap_fourcc ? s->cap_fourcc : V4L2_PIX_FMT_NV12, s->stride,
