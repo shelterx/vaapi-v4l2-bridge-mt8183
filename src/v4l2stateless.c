@@ -2150,7 +2150,12 @@ v4l2sl_derive_image(VADriverContextP ctx,
     ib->size = data_size;
     ib->data = map;
     ib->mmapped = mmapped;
-    ib->borrow_surf = (mmapped == 2 && map != surf->cpu_ptr) ? surf : NULL;
+    /* Only the memfd branch took a borrow (memfd_borrows). The expbuf branch
+     * borrowed the capture slot's CPU view, not the surface's memfd: marking
+     * it here made its DestroyImage decrement a borrow it never took, which
+     * unmaps a retired mapping one live borrower early (SIGBUS for that
+     * client). "Don't free the data" is already covered by mmapped == 2. */
+    ib->borrow_surf = borrowed_memfd ? surf : NULL;
     ib->next = driver_data->orphan_buffers;
     driver_data->orphan_buffers = ib;
 

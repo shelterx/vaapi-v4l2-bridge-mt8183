@@ -132,8 +132,9 @@ struct v4l2sl_buffer {
     unsigned int num_elements;
     void *data;
     int mmapped;             /* data from mmap (derive_image) vs malloc */
-    struct v4l2sl_surface *borrow_surf; /* mmapped==2: surface whose mapping
-                                         * is borrowed (NULL = cpu_ptr borrow) */
+    struct v4l2sl_surface *borrow_surf; /* non-NULL: this buffer borrows the
+                                         * surface's memfd mapping; DestroyImage
+                                         * releases the borrow (memfd_borrows) */
     uint32_t fourcc;         /* VAImageBufferType: fourcc of the image */
     uint32_t pitch;          /* VAImageBufferType: allocation stride */
     struct v4l2sl_buffer *next;
