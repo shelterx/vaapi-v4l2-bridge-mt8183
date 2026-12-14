@@ -663,6 +663,10 @@ int v4l2sl_gbm_surface_detile_mm21(struct v4l2sl_surface *s,
 
 void v4l2sl_gbm_surface_destroy(struct v4l2sl_surface *s)
 {
+    /* The wait calls below dereference s (and the bo guard at the end
+     * expects it may be NULL): return before touching it. */
+    if (!s)
+        return;
     v4l2sl_gbm_detile_wait(s->capture_owner);
     /* The bo is about to be freed; the GPU may still be rendering into it. */
     v4l2sl_gpu_wait_surface(s);

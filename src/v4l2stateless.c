@@ -2088,6 +2088,7 @@ v4l2sl_derive_image(VADriverContextP ctx,
     uint32_t data_size;
     void *map;
     int mmapped = 0;
+    int borrowed_memfd = 0;   /* the memfd branch took a borrow; see below */
 
     if (surf->cpu_ptr && surf->buf_index < 0) {
         map = surf->cpu_ptr;
@@ -2120,6 +2121,7 @@ v4l2sl_derive_image(VADriverContextP ctx,
          * releases the borrow (mmapped == 2). */
         mmapped = 2;
         surf->memfd_borrows++;
+        borrowed_memfd = 1;
         /* Derive reports the native V4L2 layout so zero-copy clients can
          * consume NV15/NV16; GetImage converts to P010/YUY2. */
         if (cap_fcc == V4L2_PIX_FMT_NV12)
@@ -2132,6 +2134,13 @@ v4l2sl_derive_image(VADriverContextP ctx,
 
     struct v4l2sl_buffer *ib = calloc(1, sizeof(*ib));
     if (!ib) {
+        /* Undo the memfd borrow taken above (memfd branch only — the other
+         * two backing kinds never took one, and memfd_borrows is unsigned):
+         * no buffer object exists to release it later, and a phantom borrow
+         * would gate the retired mapping's unmap for the surface's whole
+         * life. */
+        if (borrowed_memfd)
+            surf->memfd_borrows--;
         pthread_mutex_unlock(&g_v4l2sl_lock);
         return VA_STATUS_ERROR_ALLOCATION_FAILED;
     }
