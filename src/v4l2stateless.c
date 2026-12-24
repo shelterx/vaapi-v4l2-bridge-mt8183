@@ -2765,6 +2765,11 @@ v4l2sl_init(VADriverContextP ctx)
             driver_data->dev_h264_enc[0] ? driver_data->dev_h264_enc
                                          : "(none)");
 
+    /* MDP3 de-tile capability, detected once here alongside the device scan:
+     * a node whose firmware cannot run jobs must not take the hw tier later.
+     * The probe caches its verdict, so the context-time tier lookup is free. */
+    v4l2sl_mdp3_probe();
+
     /* Set context limits. Chrome sizes vaQueryConfigAttributes from
      * vaMaxNumConfigAttributes() == max_attributes. */
     ctx->max_profiles = NUM_PROFILES;

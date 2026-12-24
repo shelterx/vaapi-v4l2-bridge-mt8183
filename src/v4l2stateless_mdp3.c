@@ -118,6 +118,8 @@ static struct v4l2sl_context *g_mdp3_claim;
 static pthread_mutex_t g_mdp3_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int mdp3_reqbufs(int fd, uint32_t type, int count, uint32_t memory);
+static int mdp3_s_fmt(int fd, uint32_t type, uint32_t fourcc, uint32_t w,
+                      uint32_t h, struct v4l2_pix_format_mplane *out);
 
 static int mdp3_log(void)
 {
@@ -267,25 +269,186 @@ static int mdp3_open_node(char *path_out, size_t sz)
     return -1;
 }
 
-/* Does this box have an mdp3 m2m node at all? A board without the VPU, or a
- * kernel built without mtk-mdp3, must not cost the first stream its tier: the
- * claim is only bookkeeping. Firmware that opens but cannot run a job is a
- * different failure, caught per frame and stepped down to the GPU. */
+/* Startup capability check: can the firmware actually run an MDP3 job? A
+ * node that opens but whose firmware rejects every job (the mainline
+ * scp.img fails img_ipi_frameparam with MDP_IPI_EINVAL, "VPU MDP
+ * failure:-22") must not take the hw tier: every frame would be sent to a
+ * path that silently fails and the client composites a buffer nobody wrote.
+ * Run one tiny real job (64x64 MM21 -> NV12, MMAP buffers, a single frame)
+ * once per process and cache the verdict:
+ *   1  the job completed with no error flag
+ *   0  the job errored (V4L2_BUF_FLAG_ERROR) or never completed
+ *  -1  our own setup failed - never reject hardware because of our bug;
+ *      the caller fails open and the per-frame flag check still guards.
+ * The sequence mirrors tools/v4l2_mdp3_stream.c: S_FMT both queues, REQBUFS
+ * (MMAP), QBUF, STREAMON both (mem2mem starts a job only when both queues
+ * stream), poll, DQBUF. */
+#define MDP3_SELFTEST_MS 500
+#define MDP3_SELFTEST_W  64
+#define MDP3_SELFTEST_H  64
+
+static int mdp3_fw_ok = -1;
+
+static int mdp3_fw_selftest(void)
+{
+    char path[32];
+    struct v4l2_pix_format_mplane omp, cmp;
+    struct v4l2_plane out_pl[VIDEO_MAX_PLANES] = { 0 };
+    struct v4l2_plane cap_pl[VIDEO_MAX_PLANES] = { 0 };
+    struct v4l2_buffer b = { 0 };
+    void *out_map[VIDEO_MAX_PLANES] = { 0 };
+    void *cap_map[VIDEO_MAX_PLANES] = { 0 };
+    uint32_t out_np = 0, cap_np = 0;
+    int fd, verdict = -1, p;
+
+    fd = mdp3_open_node(path, sizeof(path));
+    if (fd < 0)
+        return -1;
+
+    if (mdp3_s_fmt(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+                   V4L2_PIX_FMT_MM21, MDP3_SELFTEST_W, MDP3_SELFTEST_H,
+                   &omp) < 0)
+        goto done;
+    if (mdp3_s_fmt(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+                   V4L2_PIX_FMT_NV12, omp.width, omp.height, &cmp) < 0)
+        goto done;
+    out_np = omp.num_planes ? omp.num_planes : 2;
+    cap_np = cmp.num_planes ? cmp.num_planes : 2;
+    if (out_np > VIDEO_MAX_PLANES || cap_np > VIDEO_MAX_PLANES)
+        goto done;
+
+    if (mdp3_reqbufs(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, 1,
+                     V4L2_MEMORY_MMAP) < 1 ||
+        mdp3_reqbufs(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, 1,
+                     V4L2_MEMORY_MMAP) < 1)
+        goto done;
+
+    memset(&b, 0, sizeof(b));
+    b.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    b.index = 0;
+    b.memory = V4L2_MEMORY_MMAP;
+    b.length = out_np;
+    b.m.planes = out_pl;
+    if (ioctl(fd, VIDIOC_QUERYBUF, &b) < 0)
+        goto done;
+    for (p = 0; p < (int)out_np; p++) {
+        out_map[p] = mmap(NULL, out_pl[p].length, PROT_READ | PROT_WRITE,
+                          MAP_SHARED, fd, out_pl[p].m.mem_offset);
+        if (out_map[p] == MAP_FAILED) {
+            out_map[p] = NULL;
+            goto done;
+        }
+        memset(out_map[p], 0, out_pl[p].length);
+    }
+
+    memset(&b, 0, sizeof(b));
+    b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    b.index = 0;
+    b.memory = V4L2_MEMORY_MMAP;
+    b.length = cap_np;
+    b.m.planes = cap_pl;
+    if (ioctl(fd, VIDIOC_QUERYBUF, &b) < 0)
+        goto done;
+    for (p = 0; p < (int)cap_np; p++) {
+        cap_map[p] = mmap(NULL, cap_pl[p].length, PROT_READ | PROT_WRITE,
+                          MAP_SHARED, fd, cap_pl[p].m.mem_offset);
+        if (cap_map[p] == MAP_FAILED) {
+            cap_map[p] = NULL;
+            goto done;
+        }
+    }
+
+    /* One job: queue the single buffer of each queue, then stream both. */
+    memset(&b, 0, sizeof(b));
+    b.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    b.index = 0;
+    b.memory = V4L2_MEMORY_MMAP;
+    b.length = out_np;
+    b.m.planes = out_pl;
+    if (ioctl(fd, VIDIOC_QBUF, &b) < 0)
+        goto done;
+    memset(&b, 0, sizeof(b));
+    b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    b.index = 0;
+    b.memory = V4L2_MEMORY_MMAP;
+    b.length = cap_np;
+    b.m.planes = cap_pl;
+    if (ioctl(fd, VIDIOC_QBUF, &b) < 0)
+        goto done;
+
+    if (mdp3_stream(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, 1) < 0 ||
+        mdp3_stream(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, 1) < 0)
+        goto done;
+
+    {
+        int pr = mdp3_poll_ms(fd, MDP3_SELFTEST_MS);
+
+        if (pr == 0)
+            verdict = 0;   /* never completed: the firmware cannot run it */
+        else if (pr > 0) {
+            memset(&b, 0, sizeof(b));
+            b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+            b.memory = V4L2_MEMORY_MMAP;
+            b.length = cap_np;
+            b.m.planes = cap_pl;
+            if (ioctl(fd, VIDIOC_DQBUF, &b) == 0)
+                verdict = (b.flags & V4L2_BUF_FLAG_ERROR) ? 0 : 1;
+        }
+        /* pr < 0: poll failed for its own reason - stay inconclusive. */
+    }
+
+done:
+    mdp3_stream(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, 0);
+    mdp3_stream(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, 0);
+    mdp3_reqbufs(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, 0, V4L2_MEMORY_MMAP);
+    mdp3_reqbufs(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, 0, V4L2_MEMORY_MMAP);
+    for (p = 0; p < (int)out_np; p++)
+        if (out_map[p])
+            munmap(out_map[p], out_pl[p].length);
+    for (p = 0; p < (int)cap_np; p++)
+        if (cap_map[p])
+            munmap(cap_map[p], cap_pl[p].length);
+    close(fd);
+    return verdict;
+}
+
+/* Does this box have a usable mdp3 m2m path? Cached per process: the node
+ * has to exist, and the firmware has to actually run a job - a node whose
+ * firmware rejects every job must not take the hw tier, or every frame is
+ * sent to a path that silently fails. Both checks run once, at first use. */
 int v4l2sl_mdp3_probe(void)
 {
-    static int state = -1;   /* -1 unknown, 0 absent, 1 present */
+    static int state = -1;   /* -1 unknown, 0 unusable, 1 usable */
     char path[32];
     int fd;
 
     if (state >= 0)
         return state;
     fd = mdp3_open_node(path, sizeof(path));
-    state = fd >= 0;
-    if (fd >= 0)
-        close(fd);
-    fprintf(stderr, "v4l2stateless: de-tile hw probe: mdp3 %s\n",
-            state ? "present" : "absent");
-    return state;
+    if (fd < 0) {
+        state = 0;
+        fprintf(stderr, "v4l2stateless: probe MDP3 de-tile -> no mtk-mdp3 "
+                        "node - HW de-tile unavailable\n");
+        return 0;
+    }
+    close(fd);
+    if (mdp3_fw_ok < 0)
+        mdp3_fw_ok = mdp3_fw_selftest();
+    if (mdp3_fw_ok == 0) {
+        state = 0;
+        fprintf(stderr,
+                "v4l2stateless: probe MDP3 de-tile -> %s present, but the "
+                "MDP3 firmware cannot run de-tile jobs - HW de-tile "
+                "unavailable\n", path);
+        return 0;
+    }
+    state = 1;
+    fprintf(stderr,
+            "v4l2stateless: probe MDP3 de-tile -> %s present, %s\n", path,
+            mdp3_fw_ok == 1
+                ? "MDP3 firmware runs jobs - HW de-tile available"
+                : "self-test inconclusive - assuming HW de-tile available");
+    return 1;
 }
 
 static int mdp3_s_fmt(int fd, uint32_t type, uint32_t fourcc,
@@ -589,6 +752,13 @@ int v4l2sl_mdp3_detile_prepared(struct v4l2sl_context *ctx,
             mdp3_reset_streams();
             return mdp3_fail(ctx, "DQBUF cap", errno);
         }
+        /* vb2 completes errored jobs, so DQBUF succeeds even when the
+         * firmware rejected the job; without this check the failure is
+         * invisible and fail_count resets every frame. */
+        if (b.flags & V4L2_BUF_FLAG_ERROR) {
+            mdp3_reset_streams();
+            return mdp3_fail(ctx, "job errored (capture buffer)", 0);
+        }
         mdp3_stage(3, mdp3_now_ms() - t0);
     }
     cap_done = (int)b.index;
@@ -610,6 +780,10 @@ int v4l2sl_mdp3_detile_prepared(struct v4l2sl_context *ctx,
         if (ioctl(g_mdp3.fd, VIDIOC_DQBUF, &b) < 0) {
             mdp3_reset_streams();
             return mdp3_fail(ctx, "DQBUF in", errno);
+        }
+        if (b.flags & V4L2_BUF_FLAG_ERROR) {
+            mdp3_reset_streams();
+            return mdp3_fail(ctx, "job errored (output buffer)", 0);
         }
         mdp3_stage(4, mdp3_now_ms() - t0);
     }

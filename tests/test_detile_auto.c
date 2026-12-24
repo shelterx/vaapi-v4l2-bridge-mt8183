@@ -1,7 +1,8 @@
 /*
  * V4L2SL_DETILE tier selection: forced modes are returned unchanged, auto
- * gives MDP3 to one context at a time and the GPU to the rest. No hardware:
- * only the claim bookkeeping runs.
+ * gives MDP3 to one context at a time and the GPU to the rest. The ladder
+ * follows what this box can actually run (both paths are probed, not
+ * assumed), so the assertions adapt to the hardware.
  */
 
 #include <stdio.h>
@@ -65,17 +66,23 @@ int main(void)
     expect(resolve("hw", a) == V4L2SL_DETILE_MDP3, "forced-hw-a");
     expect(resolve("hw", b) == V4L2SL_DETILE_MDP3, "forced-hw-b-unchanged");
 
-    /* Auto: first context gets MDP3, the others the best remaining tier. Which
-     * one that is depends on this machine (the GPU path is probed, not
-     * assumed), so the assertions follow the probe. */
+    /* Auto: first context gets MDP3 when this box can actually run it, the
+     * others the best remaining tier. Which one that is depends on this
+     * machine (both paths are probed, not assumed), so the assertions follow
+     * the probes: a box whose MDP3 firmware cannot run jobs must come up on
+     * the next tier instead. */
     int gpu_ok = v4l2sl_gpu_probe();
+    int hw_ok = v4l2sl_mdp3_probe();
     enum v4l2sl_detile_mode rest = gpu_ok ? V4L2SL_DETILE_GPU : V4L2SL_DETILE_SW;
+    enum v4l2sl_detile_mode first = hw_ok ? V4L2SL_DETILE_MDP3 : rest;
 
-    expect(resolve("auto", a) == V4L2SL_DETILE_MDP3, "auto-first-hw");
+    expect(resolve("auto", a) == first,
+           hw_ok ? "auto-first-hw" : "auto-first-no-mdp3");
     expect(resolve("auto", b) == rest, gpu_ok ? "auto-second-gpu"
                                              : "auto-second-sw");
     expect(resolve("auto", c) == rest, "auto-third-same-tier");
-    expect(resolve("auto", a) == V4L2SL_DETILE_MDP3, "auto-owner-stays-hw");
+    expect(resolve("auto", a) == first,
+           hw_ok ? "auto-owner-stays-hw" : "auto-owner-stays-next");
 
     /* A context that does not hold the claim releasing changes nothing. */
     v4l2sl_mdp3_fini(b);
@@ -83,7 +90,8 @@ int main(void)
 
     /* Releasing the claimant frees MDP3 for the next context. */
     v4l2sl_mdp3_fini(a);
-    expect(resolve("auto", d) == V4L2SL_DETILE_MDP3, "auto-reclaim-after-fini");
+    expect(resolve("auto", d) == first,
+           hw_ok ? "auto-reclaim-after-fini" : "auto-reclaim-next");
     expect(resolve("auto", c) == rest, "auto-still-one-owner");
 
     v4l2sl_mdp3_fini(d);
