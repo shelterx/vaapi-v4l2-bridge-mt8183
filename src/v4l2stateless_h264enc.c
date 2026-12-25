@@ -356,6 +356,247 @@ static uint32_t enc_strip_filler(uint8_t *buf, uint32_t len)
     return out;
 }
 
+/* ---- SPS VUI full-range patch ----
+ *
+ * The MTK encoder emits no color signaling in the SPS VUI, so clients default
+ * to limited range and crush the shadows of a full-range source (Sunshine
+ * sends JPEG-range NV12). The firmware ignores S_FMT colorspace and exposes no
+ * VUI control, so the fix is to patch the SPS itself: set
+ * video_signal_type_present_flag=1 and video_full_range_flag=1. The signal-type
+ * block is bit-spliced into the SPS and everything after the insertion point
+ * is preserved bit-for-bit, so only the VUI differs and the picture is
+ * untouched (verified by decode round-trip). Fail-safe: an SPS that cannot be
+ * parsed, or that uses scaling lists / HRD / has no VUI, is left untouched. */
+
+#define ENC_SPS_MAX_BITS 4096
+
+typedef struct { uint8_t *b; size_t n, pos; int err; } enc_sps_br;
+
+static int enc_sps_u1(enc_sps_br *r)
+{
+    if (r->pos >= r->n) { r->err = 1; return 0; }
+    return r->b[r->pos++];
+}
+
+static unsigned enc_sps_u(enc_sps_br *r, int k)
+{
+    unsigned v = 0;
+    for (int i = 0; i < k; i++) v = (v << 1) | (unsigned)enc_sps_u1(r);
+    return v;
+}
+
+static unsigned enc_sps_ue(enc_sps_br *r)
+{
+    int z = 0;
+    while (!enc_sps_u1(r)) {
+        if (++z > 64 || r->err) { r->err = 1; return 0; }
+    }
+    if (r->err) return 0;
+    unsigned v = enc_sps_u(r, z);
+    return z ? ((1u << z) - 1u) + v : 0u;
+}
+
+static int enc_sps_se(enc_sps_br *r)
+{
+    unsigned u = enc_sps_ue(r);
+    if (r->err) return 0;
+    return (u & 1) ? -(int)((u + 1) / 2) : (int)(u / 2);
+}
+
+/* De-emulate an RBSP payload into a 0/1 bit array (MSB first). */
+static int enc_rbsp_to_bits(const uint8_t *p, size_t n, uint8_t *bits, size_t *nbits)
+{
+    uint8_t rbsp[512];
+    size_t rn = 0, zc = 0;
+
+    if (n > sizeof(rbsp)) return 0;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t b = p[i];
+        if (zc >= 2 && b == 3) continue;
+        rbsp[rn++] = b;
+        zc = (b == 0) ? zc + 1 : 0;
+    }
+    if (rn * 8 > ENC_SPS_MAX_BITS) return 0;
+    for (size_t i = 0; i < rn; i++)
+        for (int bit = 0; bit < 8; bit++)
+            bits[i * 8 + bit] = (rbsp[i] >> (7 - bit)) & 1;
+    *nbits = rn * 8;
+    return 1;
+}
+
+/* Parse the SPS to locate video_signal_type_present_flag and the syntax end.
+ * Returns 1 on success; *patch is 1 when the flag was present-but-zero. */
+static int enc_parse_sps(enc_sps_br *r, size_t *sig_pos, int *sig_val,
+                         size_t *syntax_end, int *patch)
+{
+    unsigned profile_idc = enc_sps_u(r, 8);
+    (void)enc_sps_u(r, 6); (void)enc_sps_u(r, 2);
+    (void)enc_sps_u(r, 8);
+    (void)enc_sps_ue(r);
+    if (profile_idc == 100 || profile_idc == 110 || profile_idc == 128 ||
+        profile_idc == 138 || profile_idc == 144) {
+        unsigned chroma = enc_sps_ue(r);
+        if (r->err) return 0;
+        if (chroma == 3) (void)enc_sps_u1(r);
+        (void)enc_sps_ue(r); (void)enc_sps_ue(r);
+        (void)enc_sps_u1(r);
+        if (enc_sps_u1(r)) return 0;      /* scaling lists: unsupported, bail */
+    }
+    (void)enc_sps_ue(r);
+    unsigned poc = enc_sps_ue(r);
+    if (r->err) return 0;
+    if (poc == 0) {
+        (void)enc_sps_ue(r);
+    } else if (poc == 1) {
+        (void)enc_sps_u1(r); (void)enc_sps_se(r); (void)enc_sps_se(r);
+        unsigned n = enc_sps_ue(r);
+        if (r->err) return 0;
+        for (unsigned i = 0; i <= n; i++) (void)enc_sps_se(r);
+    }
+    (void)enc_sps_ue(r);
+    (void)enc_sps_u1(r);
+    (void)enc_sps_ue(r);
+    (void)enc_sps_ue(r);
+    unsigned mb_only = enc_sps_u1(r);
+    if (r->err) return 0;
+    if (!mb_only) (void)enc_sps_u1(r);
+    (void)enc_sps_u1(r);
+    if (enc_sps_u1(r)) {
+        for (int i = 0; i < 4; i++) (void)enc_sps_ue(r);
+        if (r->err) return 0;
+    }
+    if (!enc_sps_u1(r)) return 0;         /* no VUI: nothing to patch */
+    if (enc_sps_u1(r)) {                  /* aspect_ratio_info_present */
+        unsigned idc = enc_sps_u(r, 8);
+        if (r->err) return 0;
+        if (idc == 255) { (void)enc_sps_u(r, 16); (void)enc_sps_u(r, 16); }
+    }
+    if (enc_sps_u1(r)) (void)enc_sps_u1(r);   /* overscan_info_present */
+    *sig_pos = r->pos;
+    *sig_val = enc_sps_u1(r);
+    if (r->err) return 0;
+    *patch = (*sig_val == 0);
+    if (*sig_val == 1) {
+        (void)enc_sps_u(r, 3); (void)enc_sps_u1(r);
+        if (enc_sps_u1(r)) {
+            (void)enc_sps_u(r, 5); (void)enc_sps_u(r, 5); (void)enc_sps_u(r, 5);
+        }
+    }
+    if (enc_sps_u1(r)) { (void)enc_sps_ue(r); (void)enc_sps_ue(r); if (r->err) return 0; }
+    if (enc_sps_u1(r)) {
+        (void)enc_sps_u(r, 32); (void)enc_sps_u(r, 32); (void)enc_sps_u1(r);
+        if (r->err) return 0;
+    }
+    unsigned nal_hrd = enc_sps_u1(r), vcl_hrd = enc_sps_u1(r);
+    if (r->err) return 0;
+    if (nal_hrd || vcl_hrd) return 0;     /* HRD: unsupported, bail */
+    (void)enc_sps_u1(r);                  /* pic_struct_present */
+    if (enc_sps_u1(r)) {
+        (void)enc_sps_u1(r);
+        for (int i = 0; i < 6; i++) (void)enc_sps_ue(r);
+        if (r->err) return 0;
+    }
+    *syntax_end = r->pos;
+    return 1;
+}
+
+/* Emulation-prevent an RBSP byte buffer into out; returns the output length. */
+static size_t enc_rbsp_emit(const uint8_t *rbsp, size_t rn, uint8_t *out)
+{
+    size_t on = 0;
+    int zc = 0;
+    for (size_t i = 0; i < rn; i++) {
+        uint8_t b = rbsp[i];
+        if (zc >= 2 && b <= 3) out[on++] = 3;
+        out[on++] = b;
+        zc = (b == 0) ? zc + 1 : 0;
+    }
+    return on;
+}
+
+/* Patch one SPS payload (bytes after the NAL header). Returns the new length,
+ * or 0 to leave it untouched. dst needs room for the (slightly larger) result. */
+static size_t enc_patch_sps_payload(const uint8_t *payload, size_t plen,
+                                    uint8_t *dst, size_t dcap)
+{
+    uint8_t bits[ENC_SPS_MAX_BITS];
+    size_t nbits = 0, sig_pos = 0, syntax_end = 0;
+    int sig_val = 0, patch = 0;
+    enc_sps_br r = { .b = bits, .n = 0, .pos = 0, .err = 0 };
+
+    if (!enc_rbsp_to_bits(payload, plen, bits, &nbits)) return 0;
+    r.n = nbits;
+    if (!enc_parse_sps(&r, &sig_pos, &sig_val, &syntax_end, &patch)) return 0;
+    if (!patch) return 0;
+
+    uint8_t nb[ENC_SPS_MAX_BITS];
+    size_t nn = 0;
+    for (size_t i = 0; i < sig_pos; i++) nb[nn++] = bits[i];
+    nb[nn++] = 1;                              /* video_signal_type_present_flag */
+    nb[nn++] = 1; nb[nn++] = 0; nb[nn++] = 1;  /* video_format = 5 (unspecified) */
+    nb[nn++] = 1;                              /* video_full_range_flag = 1 */
+    nb[nn++] = 0;                              /* colour_description_present_flag */
+    for (size_t i = sig_pos + 1; i < syntax_end; i++) nb[nn++] = bits[i];
+    nb[nn++] = 1;                              /* rbsp_trailing_bits */
+    while (nn % 8) nb[nn++] = 0;
+
+    size_t rbn = nn / 8;
+    uint8_t rbsp[512];
+    if (rbn > sizeof(rbsp)) return 0;
+    for (size_t i = 0; i < rbn; i++) {
+        uint8_t b = 0;
+        for (int bit = 0; bit < 8; bit++) b = (b << 1) | nb[i * 8 + bit];
+        rbsp[i] = b;
+    }
+    if (rbn + rbn / 2 + 4 > dcap) return 0;
+    return enc_rbsp_emit(rbsp, rbn, dst);
+}
+
+/* Patch every SPS NAL in an assembled packet, in place. Returns the new length;
+ * leaves the packet untouched if anything is unparseable or there is no room. */
+static uint32_t enc_patch_sps(uint8_t *buf, uint32_t len, uint32_t cap)
+{
+    uint32_t i = 0;
+
+    while (i + 4 < len) {
+        uint32_t nal, next, end;
+        int type;
+
+        if (buf[i] || buf[i + 1] || buf[i + 2] != 1) { i++; continue; }
+        nal = i + 3;
+        type = buf[nal] & 0x1f;
+        next = nal + 1;
+        while (next + 3 < len &&
+               !(buf[next] == 0 && buf[next + 1] == 0 && buf[next + 2] == 1))
+            next++;
+        end = (next + 3 < len) ? next : len;
+
+        if (type == 7) {
+            uint8_t newpay[1024];
+            uint32_t oldpl = end - (nal + 1);
+            size_t npl = enc_patch_sps_payload(buf + nal + 1, oldpl,
+                                               newpay, sizeof(newpay));
+            if (npl) {
+                /* The patched payload may be shorter or longer than the
+                 * original; memmove handles either direction, so move the
+                 * tail to its new position unconditionally. */
+                int64_t delta = (int64_t)npl - (int64_t)oldpl;
+                int64_t new_len = (int64_t)len + delta;
+                int64_t new_end = (int64_t)end + delta;
+
+                if (new_len >= 0 && (uint64_t)new_len <= cap) {
+                    memmove(buf + new_end, buf + end, len - end);
+                    memcpy(buf + nal + 1, newpay, npl);
+                    len = (uint32_t)new_len;
+                    end = (uint32_t)new_end;
+                }
+            }
+        }
+        i = end;
+    }
+    return len;
+}
+
 VAStatus v4l2sl_h264_enc_encode(struct v4l2sl_context *ctx,
                                 struct v4l2sl_buffer **buffers, int num_buffers)
 {
@@ -797,6 +1038,11 @@ have_session:
         total = enc_strip_filler(seg->buf, total);
         if (!total)
             goto fail;
+        /* Signal full range in the SPS so clients do not crush the shadows of a
+         * full-range source (enc_patch_sps). This runs before
+         * the parameter-set cache below, so the cached SPS is patched too and
+         * every IDR carries the corrected VUI. */
+        total = enc_patch_sps(seg->buf, total, cap);
         /* Re-emit the parameter sets before every IDR. Without this only the
          * first frame of a session carries SPS/PPS, so anything that starts
          * decoding at a later IDR - a reconnecting streaming client - cannot

@@ -76,6 +76,20 @@ static unsigned char mem_cap[4][1 << 14];
 /* What the assembled packets contained, counted by scan_packet(). */
 static int g_saw_filler, g_saw_sps, g_saw_idr;
 
+/* The real 640x480 SPS the fake encoder hands the bridge, and the exact bytes
+ * its SPS patcher must produce (video_signal_type_present=1, video_format=5,
+ * video_full_range=1). Golden value from the standalone patcher that was
+ * validated against trace_headers/ffprobe and a decode round-trip. */
+static const unsigned char real_sps[] = {
+    0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0xac, 0x1b,
+    0x1a, 0xc0, 0xa0, 0x3d, 0xa0, 0x1e, 0x11, 0x08, 0xa7, 0x00
+};
+static const unsigned char real_sps_patched[] = {
+    0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0xac, 0x1b,
+    0x1a, 0xc0, 0xa0, 0x3d, 0xa6, 0xc0, 0xf0, 0x88, 0x45, 0x38
+};
+static int g_sps_golden_ok = -1;   /* -1 unchecked, 1 patched, 0 left untouched */
+
 static void scan_packet(const uint8_t *buf, uint32_t len)
 {
     for (uint32_t i = 0; i + 4 < len; i++) {
@@ -123,7 +137,6 @@ static void encode_if_ready(void)
         if (avail < need)
             return;                    /* no free coded buffer: encoder stalls */
         for (int c = 0; c < q_cap.n && need; c++) {
-            static const unsigned char sps[] = { 0, 0, 0, 1, 0x67, 0x4d, 0, 0x28 };
             /* Picture buffer: the firmware's CBR filler (bare 0xff run, no
              * trailing bits) followed by the IDR, as on the real device. */
             static const unsigned char pic[] = {
@@ -138,8 +151,8 @@ static void encode_if_ready(void)
             if (q_cap.state[c] != BUF_QUEUED)
                 continue;
             if (g_first_picture && need == 2) {
-                memcpy(mem_cap[c], sps, sizeof(sps));
-                q_cap.used[c] = (int)sizeof(sps);
+                memcpy(mem_cap[c], real_sps, sizeof(real_sps));
+                q_cap.used[c] = (int)sizeof(real_sps);
             } else {
                 memcpy(mem_cap[c], pic, sizeof(pic));
                 q_cap.used[c] = (int)sizeof(pic);
@@ -417,6 +430,11 @@ static int run_pictures(int n)
             VACodedBufferSegment *seg = coded->data;
 
             scan_packet(seg->buf, seg->size);
+            if (g_sps_golden_ok < 0)
+                g_sps_golden_ok =
+                    seg->size >= sizeof(real_sps_patched) &&
+                    memcmp(seg->buf, real_sps_patched,
+                           sizeof(real_sps_patched)) == 0;
             ok++;
         }
     }
@@ -591,6 +609,7 @@ int main(void)
     expect(n_pictures == 5, "encoder-saw-every-frame");
     expect(!g_saw_filler, "filler-nals-stripped");
     expect(g_saw_sps > 0 && g_saw_idr > 0, "picture-data-intact");
+    expect(g_sps_golden_ok == 1, "sps-patched-to-full-range");
 
     printf("--- injected setup failure must not leak the fd\n");
     memset(&q_out, 0, sizeof(q_out));
