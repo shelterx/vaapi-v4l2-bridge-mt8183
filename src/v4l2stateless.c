@@ -937,6 +937,24 @@ v4l2sl_create_surfaces2(VADriverContextP ctx,
             fourcc = attrib_list[i].value.value.i;
     }
 
+    /* Extract the external-buffer import descriptor (if any) regardless of the
+     * debug gate: by default we bind it as the surface bo so de-tile writes
+     * into the buffer the client samples. Chromium's pool-recycle path imports
+     * the previous session's exported bo and samples that, so dropping the
+     * import (allocating our own memfd) makes it consume a stale buffer. Opt
+     * out with V4L2SL_IMPORT_EXTBUF=0 to restore that drop-the-import behavior. */
+    int mem_type = -1;
+    const void *extbuf = NULL;
+    for (unsigned int i = 0; i < num_attribs; i++) {
+        if (attrib_list[i].type == VASurfaceAttribMemoryType &&
+            attrib_list[i].value.type == VAGenericValueTypeInteger)
+            mem_type = attrib_list[i].value.value.i;
+        else if (attrib_list[i].type ==
+                     VASurfaceAttribExternalBufferDescriptor &&
+                 attrib_list[i].value.type == VAGenericValueTypePointer)
+            extbuf = attrib_list[i].value.value.p;
+    }
+
     /* I420 and the RGB fourccs are accepted and backed as NV12: same size, and
      * the export reports NV12, so the client is told what it actually got. */
     if (fourcc != VA_FOURCC_NV12 && fourcc != VA_FOURCC_P010 &&
@@ -951,8 +969,58 @@ v4l2sl_create_surfaces2(VADriverContextP ctx,
         return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
     }
 
-    return v4l2sl_create_surfaces(ctx, width, height, fourcc,
-                                  num_surfaces, surfaces);
+    VAStatus st = v4l2sl_create_surfaces(ctx, width, height, fourcc,
+                                         num_surfaces, surfaces);
+    /* Bind the client's imported dma-buf as the surface bo so every de-tile
+     * engine lands the frame in the buffer the client samples (default on; opt
+     * out with V4L2SL_IMPORT_EXTBUF=0). On any refusal the surface keeps its
+     * memfd backing (the old behavior). */
+    if (st == VA_STATUS_SUCCESS && extbuf &&
+        mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME &&
+        v4l2sl_import_extbuf_wanted()) {
+        const VASurfaceAttribExternalBuffers *eb = extbuf;
+        uint32_t pitch = eb->num_planes > 0 ? eb->pitches[0] : 0;
+        /* Derive the imported bo's UV row position from the descriptor's chroma
+         * offset — that is where the client actually puts UV. Validate the plane
+         * geometry first: two planes, equal pitches, zero first-plane offset, a
+         * row-aligned second-plane offset, and a data_size covering the UV plane.
+         * An unvalidated descriptor is refused so we never write UV at a guessed
+         * offset; the ownerless surface_uv_rows fallback would return the visible
+         * height (e.g. 1080), short of the client's aligned chroma row (1088). */
+        uint32_t uv_rows = 0;
+        int geom_ok = 0;
+        if (eb->num_planes == 2 && eb->pitches[0] > 0 &&
+            eb->pitches[0] == eb->pitches[1] && eb->offsets[0] == 0 &&
+            eb->offsets[1] > 0 && (eb->offsets[1] % eb->pitches[0]) == 0) {
+            uv_rows = eb->offsets[1] / eb->pitches[0];
+            uint64_t uv_plane_rows = ((uint64_t)uv_rows + 1) / 2;
+            geom_ok = eb->data_size >= eb->offsets[1] +
+                                       (uint64_t)eb->pitches[1] * uv_plane_rows;
+        }
+        if (eb->buffers && eb->num_buffers > 0 && geom_ok) {
+            for (unsigned int i = 0;
+                 i < num_surfaces && i < (unsigned)eb->num_buffers; i++) {
+                struct v4l2sl_surface *s =
+                    v4l2sl_surface_by_id(ctx->pDriverData, surfaces[i]);
+                int fd = (int)eb->buffers[i];
+                if (!s)
+                    continue;
+                pthread_mutex_lock(&g_v4l2sl_lock);
+                int r = v4l2sl_gbm_surface_import_extbuf(s, fd, pitch,
+                                                         uv_rows);
+                pthread_mutex_unlock(&g_v4l2sl_lock);
+                if (r != 0)
+                    v4l2sl_explog("v4l2stateless: create_surfaces2 "
+                                  "import-extbuf surf=%u fd=%d refused, "
+                                  "keeping memfd\n",
+                                  (unsigned)surfaces[i], fd);
+            }
+        } else if (eb->buffers && eb->num_buffers > 0) {
+            v4l2sl_explog("v4l2stateless: create_surfaces2 import-extbuf "
+                          "descriptor geometry unvalidated, keeping memfd\n");
+        }
+    }
+    return st;
 }
 
 void v4l2sl_collect_decode_buffers(struct v4l2sl_buffer **buffers, int n,

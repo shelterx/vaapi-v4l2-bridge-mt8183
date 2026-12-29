@@ -269,6 +269,73 @@ int v4l2sl_gbm_surface_ensure(struct v4l2sl_surface *s)
     return 0;
 }
 
+/* [default on; opt out with V4L2SL_IMPORT_EXTBUF=0] Bind a client-imported
+ * linear dma-buf as the
+ * surface's bo so every de-tile engine writes into the buffer the client
+ * samples. Our export packs Y+UV into one single-plane R8 bo and describes it
+ * to the client as NV12, so the import must come back as R8 at the packed
+ * height using the client's reported pitch — not as a 2-plane NV12 import.
+ * uv_rows is the UV row position from the client descriptor's chroma offset;
+ * 0 falls back to surface_uv_rows (bridge-allocated geometry). Returns 0 on
+ * success; on any mismatch or failure the surface keeps its memfd backing and
+ * the caller falls back (never silently wrong). */
+int v4l2sl_gbm_surface_import_extbuf(struct v4l2sl_surface *s,
+                                     int fd, uint32_t pitch, uint32_t uv_rows)
+{
+    struct gbm_device *dev;
+    struct gbm_import_fd_data imp;
+    struct gbm_bo *bo;
+    uint32_t uv, rows;
+
+    if (!s || fd < 0 || s->gbm_bo)
+        return -1;
+    if (s->width == 0 || s->height == 0)
+        return -1;
+    /* NV12 decode surfaces only; the packed R8 layout is what de-tile writes. */
+    if (s->format && s->format != VA_FOURCC_NV12)
+        return -1;
+    if (s->cap_fourcc && s->cap_fourcc != V4L2_PIX_FMT_NV12 &&
+        s->cap_fourcc != V4L2_PIX_FMT_MM21)
+        return -1;
+
+    dev = v4l2sl_gbm_device();
+    if (!dev)
+        return -1;
+
+    /* The client descriptor's chroma offset is authoritative for an imported
+     * buffer: it says where the client puts UV. surface_uv_rows would return
+     * the visible height for an ownerless surface (e.g. 1080 for 1080p), which
+     * is short of the client's aligned chroma row (1088) and would write UV at
+     * the wrong offset. Prefer the descriptor's row; fall back only when the
+     * caller has no descriptor geometry (uv_rows == 0). */
+    uv = uv_rows > 0 ? uv_rows : surface_uv_rows(s);
+    rows = uv + (uv + 1) / 2;
+    imp.fd = fd;
+    imp.width = s->width;
+    imp.height = rows;
+    imp.stride = pitch ? pitch : s->width;
+    imp.format = GBM_FORMAT_R8;
+
+    bo = gbm_bo_import(dev, GBM_BO_IMPORT_FD, &imp,
+                       GBM_BO_USE_LINEAR | GBM_BO_USE_RENDERING);
+    if (!bo) {
+        v4l2sl_explog("v4l2stateless: import-extbuf surf=%u fd=%d %ux%u "
+                      "stride=%u FAILED (%s)\n",
+                      (unsigned)s->surface_id, fd, s->width, rows,
+                      imp.stride, strerror(errno));
+        return -1;
+    }
+    s->gbm_bo = bo;
+    s->gbm_stride = gbm_bo_get_stride_for_plane(bo, 0);
+    s->bo_uv_rows = uv;
+    s->last_writer = V4L2SL_WRITER_NONE;
+    v4l2sl_explog("v4l2stateless: import-extbuf surf=%u fd=%d %ux%u "
+                  "stride=%u bo-stride=%u ok\n",
+                  (unsigned)s->surface_id, fd, s->width, rows,
+                  imp.stride, s->gbm_stride);
+    return 0;
+}
+
 /* Upload the surface's current pixel data into its bo. The pixels live in
  * either cpu_ptr (VPP output, vaPutImage uploads; image layout: Y@0,
  * UV@cpu_stride*h) or the memfd (decode pull_capture; capture layout).

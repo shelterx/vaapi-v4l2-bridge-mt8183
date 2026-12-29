@@ -430,6 +430,7 @@ struct v4l2sl_context {
      * v4l2sl_detile_mode(). Every per-frame decision reads this, not the
      * global, so a context can pick its own tier. */
     enum v4l2sl_detile_mode detile;
+    uint8_t sw_fallback_logged;  /* one-shot: this context logged its sw fallback */
     /* This context's pending asynchronous de-tile job (one at a time). */
     struct v4l2sl_async_detile adetile;
 };
@@ -586,6 +587,11 @@ VAStatus v4l2sl_surface_fill_prime(const struct v4l2sl_surface *surf,
  * decode surfaces. VPU capture buffers are never exported (chip bug); the
  * bo is panthor system memory kept in sync by pull_capture. */
 int v4l2sl_gbm_surface_ensure(struct v4l2sl_surface *s);
+/* Default on (opt out with V4L2SL_IMPORT_EXTBUF=0): bind a client-imported
+ * dma-buf as the bo. uv_rows is the imported bo's UV row position derived from
+ * the client descriptor's chroma offset; 0 means fall back to surface_uv_rows. */
+int v4l2sl_gbm_surface_import_extbuf(struct v4l2sl_surface *s,
+                                     int fd, uint32_t pitch, uint32_t uv_rows);
 /* The process-wide gbm device the surface bos are allocated from. Also what
  * the GPU de-tiler hangs its EGLDisplay on, so the bos are importable. */
 struct gbm_device *v4l2sl_gbm_device_ref(void);
@@ -648,6 +654,10 @@ int v4l2sl_capture_expbuf_plane(struct v4l2sl_context *ctx, int buf_index,
 int v4l2sl_claim_capture_for_export(struct v4l2sl_context *ctx,
                                    struct v4l2sl_surface *surf);
 int v4l2sl_expbuf_export_wanted(void);
+/* Default on (opt out with V4L2SL_IMPORT_EXTBUF=0): bind a client-imported
+ * dma-buf as the surface bo so de-tile writes into the buffer the client
+ * samples. */
+int v4l2sl_import_extbuf_wanted(void);
 void v4l2sl_explog(const char *fmt, ...);
 typedef int (*v4l2sl_ioctl_fn)(int fd, unsigned long request, void *arg);
 void v4l2sl_set_ioctl_hook(v4l2sl_ioctl_fn fn);

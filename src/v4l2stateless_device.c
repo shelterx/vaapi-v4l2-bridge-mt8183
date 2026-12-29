@@ -1651,9 +1651,20 @@ static int pull_capture_inner(struct v4l2sl_context *ctx,
      * (the only reset is the MDP3 init path), so requiring !mdp3.disabled here
      * sent every frame of a stepped-down context through the software de-tile
      * while the log claimed GPU. */
-    hw_try = (fcc == V4L2_PIX_FMT_MM21) && surf->gbm_bo && geom_ok &&
-             ((ctx->detile == V4L2SL_DETILE_MDP3 && !ctx->mdp3.disabled) ||
-              (ctx->detile == V4L2SL_DETILE_GPU && v4l2sl_gpu_usable()));
+    int wants_hw = (ctx->detile == V4L2SL_DETILE_MDP3 && !ctx->mdp3.disabled) ||
+                   (ctx->detile == V4L2SL_DETILE_GPU && v4l2sl_gpu_usable());
+    hw_try = (fcc == V4L2_PIX_FMT_MM21) && surf->gbm_bo && geom_ok && wants_hw;
+    if (fcc == V4L2_PIX_FMT_MM21 && wants_hw && !ctx->sw_fallback_logged &&
+        (!surf->gbm_bo || !geom_ok)) {
+        ctx->sw_fallback_logged = 1;
+        fprintf(stderr,
+                "v4l2stateless: de-tile tier %s but surface %u %s - "
+                "this context de-tiles in software\n",
+                ctx->detile == V4L2SL_DETILE_MDP3 ? "hw" : "gpu",
+                (unsigned)surf->surface_id,
+                surf->gbm_bo ? "bo geometry != capture geometry"
+                             : "has no bo (never exported)");
+    }
     if (!hw_try) {
         if (v4l2sl_mmap_one_capture(ctx, buf_index) < 0)
             return -1;
@@ -2171,6 +2182,32 @@ int v4l2sl_expbuf_export_wanted(void)
         once = 1;
         if (v4l2sl_debug)
             fprintf(stderr, "v4l2stateless: EXPBUF wanted=%d pid=%d\n",
+                    wanted, getpid());
+    }
+    return wanted;
+}
+
+/* Honor a client-imported dma-buf (VASurfaceAttribExternalBufferDescriptor)
+ * as the surface's bo instead of allocating our own. Default ON after the
+ * freeze root-cause proof: the bridge used to drop the import and decode into
+ * a fresh memfd, which is correct only when the client samples what we export.
+ * Chromium's pool-recycle path imports the previous session's exported bo and
+ * samples *that*, so a dropped import makes it consume a stale buffer. Opt out
+ * with =0 to fall back to the old drop-the-import behavior. */
+int v4l2sl_import_extbuf_wanted(void)
+{
+    static int once, wanted;
+    if (!once) {
+        const char *e = getenv("V4L2SL_IMPORT_EXTBUF");
+
+        /* Default ON after the freeze fix was confirmed on-device. Opt out
+         * with =0. */
+        wanted = 1;
+        if (e && e[0] == '0')
+            wanted = 0;
+        once = 1;
+        if (v4l2sl_debug)
+            fprintf(stderr, "v4l2stateless: IMPORT_EXTBUF wanted=%d pid=%d\n",
                     wanted, getpid());
     }
     return wanted;

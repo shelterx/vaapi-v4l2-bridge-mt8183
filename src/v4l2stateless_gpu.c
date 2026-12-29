@@ -19,11 +19,12 @@
  * session.
  *
  * Synchronisation: the job ends with glFlush() plus a dma-buf write fence
- * (DMA_BUF_IOCTL_EXPORT_SYNC_FILE) that the job waits for before returning,
- * so the caller only ever sees a fully written bo. Handing the bo to
- * Chromium without waiting is what the implicit-fence experiments showed to
- * be correct but GPU-serialising; here the wait happens on the async worker
- * thread, which is idle anyway.
+ * (DMA_BUF_IOCTL_EXPORT_SYNC_FILE). That fence is published for the next user
+ * of the buffer, not waited on here - the per-frame wait is opt-in via
+ * V4L2SL_GPU_WAIT. The de-tile itself is a ~2 ms job, and Chromium composites
+ * the bo at the earliest a vsync later, so a zero-copy client samples a bo
+ * whose write has long finished. The implicit-fence experiments showed that
+ * waiting on the fence is correct but GPU-serialising.
  *
  * Threading: all GL runs on one persistent thread. The async de-tile worker
  * is created per frame, and binding an EGL context on a fresh thread each
