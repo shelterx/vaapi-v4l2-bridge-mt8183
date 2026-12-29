@@ -228,10 +228,17 @@ static uint32_t surface_uv_rows(const struct v4l2sl_surface *s)
 {
     if (!hw_layout_requested())
         return s->height;
-    if (s->aligned_h)
-        return s->aligned_h;
+    /* The owning context's negotiated capture height is authoritative: the
+     * de-tile engines write exactly cap_height rows, so the bo must match it.
+     * aligned_h can be a stale pre-negotiation stamp (vaDeriveImage runs before
+     * the geometry is known and falls back to the raw surface height), which at
+     * non-64-aligned stream heights (e.g. 360p: raw 368 vs aligned 384) leaves
+     * the bo short and drops the context to software de-tile. Prefer the
+     * negotiated height; fall back to aligned_h only when there is no owner. */
     if (s->capture_owner && s->capture_owner->cap_height)
         return s->capture_owner->cap_height;
+    if (s->aligned_h)
+        return s->aligned_h;
     return (s->height + 63) & ~63u;
 }
 

@@ -1658,12 +1658,13 @@ static int pull_capture_inner(struct v4l2sl_context *ctx,
         (!surf->gbm_bo || !geom_ok)) {
         ctx->sw_fallback_logged = 1;
         fprintf(stderr,
-                "v4l2stateless: de-tile tier %s but surface %u %s - "
-                "this context de-tiles in software\n",
+                "v4l2stateless: de-tile tier %s but surface %u %s "
+                "(bo_uv=%u alh=%u) - this context de-tiles in software\n",
                 ctx->detile == V4L2SL_DETILE_MDP3 ? "hw" : "gpu",
                 (unsigned)surf->surface_id,
                 surf->gbm_bo ? "bo geometry != capture geometry"
-                             : "has no bo (never exported)");
+                             : "has no bo (never exported)",
+                surf->bo_uv_rows, alh);
     }
     if (!hw_try) {
         if (v4l2sl_mmap_one_capture(ctx, buf_index) < 0)

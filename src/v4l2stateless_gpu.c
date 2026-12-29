@@ -1033,10 +1033,14 @@ static int gpu_job(struct v4l2sl_surface *s, int y_fd, int uv_fd)
      * not a whole number of tiles cannot be de-tiled this way. */
     if (!cap_stride || !ah || cap_stride % 16 || ah % 32 || s->gbm_stride < 16)
         goto out;
-    /* The de-tile reads ah luma rows from the capture plane (s->aligned_h
-     * rows). A bo taller than the capture -- a surface created past the
-     * clamped geometry -- would read past it, so refuse the job. */
-    if (ah > s->aligned_h)
+    /* The de-tile reads ah luma rows from the capture plane. The capture plane
+     * is the negotiated MM21 buffer, whose height is the owning context's
+     * cap_height - not the surface's aligned_h stamp, which can be a stale
+     * pre-negotiation value (raw surface height). A bo taller than the capture
+     * would read past it, so refuse the job. */
+    uint32_t cap_h = s->capture_owner ? s->capture_owner->cap_height
+                                      : s->aligned_h;
+    if (ah > cap_h)
         goto out;
     tiles = (cap_stride / 16) * (ah / 32);
     /* Never write past the bo's row stride, and never read past the source
