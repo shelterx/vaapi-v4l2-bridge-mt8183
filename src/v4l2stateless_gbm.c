@@ -420,7 +420,9 @@ static void detile_planes_to(const uint8_t *ysrc, const uint8_t *usrc,
  * The job reads the surface's capture slot and writes its GBM bo, so every
  * path that can free/reuse either must call v4l2sl_gbm_detile_wait(ctx) first:
  * context release, capture renegotiation, decode reset, surface destroy,
- * memfd refill, export, and vaSyncSurface.
+ * memfd refill, and vaSyncSurface. Export is deliberately not one of them:
+ * vaExportSurfaceHandle is not a sync point, so it hands out the fd without
+ * joining the job (the client must vaSyncSurface before reading).
  */
 /* The job itself lives on the context (struct v4l2sl_async_detile): one job in
  * flight per stream, so a slow engine cannot serialise the others. */
@@ -761,7 +763,9 @@ VAStatus v4l2sl_surface_fill_prime_gbm(const struct v4l2sl_surface *surf,
 
     if (!surf || !surf->gbm_bo || !descriptor)
         return VA_STATUS_ERROR_INVALID_SURFACE;
-    v4l2sl_gbm_detile_wait(surf->capture_owner);   /* hand out a finished bo */
+    /* vaExportSurfaceHandle is not a sync point: libva requires the client to
+     * vaSyncSurface() before reading, and vaSyncSurface joins the de-tile job,
+     * so hand out the fd without waiting. The fd stays valid while the job runs. */
     fd = gbm_bo_get_fd_for_plane(surf->gbm_bo, 0);
     if (fd < 0)
         return VA_STATUS_ERROR_OPERATION_FAILED;
