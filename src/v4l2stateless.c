@@ -1000,12 +1000,19 @@ v4l2sl_create_surfaces2(VADriverContextP ctx,
         if (eb->buffers && eb->num_buffers > 0 && geom_ok) {
             for (unsigned int i = 0;
                  i < num_surfaces && i < (unsigned)eb->num_buffers; i++) {
+                int fd = (int)eb->buffers[i];
+
+                /* Look up AND import under the lock. The surface table is only
+                 * safe to read serialized; a concurrent vaDestroySurfaces
+                 * between an unlocked lookup and the import would hand us a
+                 * freed surface (use-after-free). */
+                pthread_mutex_lock(&g_v4l2sl_lock);
                 struct v4l2sl_surface *s =
                     v4l2sl_surface_by_id(ctx->pDriverData, surfaces[i]);
-                int fd = (int)eb->buffers[i];
-                if (!s)
+                if (!s) {
+                    pthread_mutex_unlock(&g_v4l2sl_lock);
                     continue;
-                pthread_mutex_lock(&g_v4l2sl_lock);
+                }
                 int r = v4l2sl_gbm_surface_import_extbuf(s, fd, pitch,
                                                          uv_rows);
                 pthread_mutex_unlock(&g_v4l2sl_lock);
