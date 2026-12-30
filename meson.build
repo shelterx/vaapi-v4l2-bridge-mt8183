@@ -136,6 +136,42 @@ test_capture_cpu_view = executable('test_capture_cpu_view',
 
 test('capture_cpu_view', test_capture_cpu_view)
 
+# Drives the driver's real vaCreateSurfaces2 callback through its vtable (the
+# freeze fix): initializes via __vaDriverInit_1_20, builds a genuine two-plane
+# NV12 packed-R8 dma-buf on a plain GBM device, and asserts the import binds it
+# as the surface bo. No test-specific exports, no display server. Skips without
+# a render node. V4L2SL_IMPORT_EXTBUF is cached on first use, so the on/off
+# behaviors cannot share a process — run it twice with the flag set explicitly.
+# (The real init runs the device scan + MDP3 probe, so these take a couple s.)
+test_extbuf_import = executable('test_extbuf_import',
+  files('tests/test_extbuf_import.c'),
+  link_with: libv4l2sl_core,
+  include_directories: inc,
+  dependencies: [libva_dep, libdrm_dep, gbm_dep],
+)
+
+test('extbuf_import', test_extbuf_import,
+  env: ['V4L2SL_IMPORT_EXTBUF=1'])
+test('extbuf_import_off', test_extbuf_import,
+  env: ['V4L2SL_IMPORT_EXTBUF=0'])
+
+# Owner-backed import geometry (13ea183): with a capture owner the packed bo
+# uses the negotiated aligned height (1088 for 1080p), not the visible height.
+# Creates the surface through the driver's vtable, attaches the owner, then
+# imports via the already-exported v4l2sl_gbm_surface_import_extbuf. Skips
+# without a render node; it runs once.
+test_extbuf_import_owner = executable('test_extbuf_import_owner',
+  files('tests/test_extbuf_import_owner.c'),
+  link_with: libv4l2sl_core,
+  include_directories: inc,
+  dependencies: [libva_dep, libdrm_dep, gbm_dep],
+)
+
+# Pin V4L2SL_DETILE=auto so an inherited =sw cannot flip surface_uv_rows to the
+# visible height and change the expected geometry.
+test('extbuf_import_owner', test_extbuf_import_owner,
+  env: ['V4L2SL_DETILE=auto'])
+
 # Drives the real H.264 encoder through a fake vb2 device: no VPU needed, and
 # it pins the session-reuse and queue-cycle properties that broke three times.
 test_h264enc_session = executable('test_h264enc_session',
