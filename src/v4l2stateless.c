@@ -2840,10 +2840,12 @@ v4l2sl_init(VADriverContextP ctx)
             driver_data->dev_h264_enc[0] ? driver_data->dev_h264_enc
                                          : "(none)");
 
-    /* MDP3 de-tile capability, detected once here alongside the device scan:
-     * a node whose firmware cannot run jobs must not take the hw tier later.
-     * The probe caches its verdict, so the context-time tier lookup is free. */
-    v4l2sl_mdp3_probe();
+    /* MDP3 de-tile capability is NOT probed here. The self-test submits a real
+     * job and can block ~2 s on firmware that cannot run it; running it inside
+     * vaInitialize would hold an app's capability check hostage (Firefox's
+     * consolidated probe gives up at 2 s). It is resolved lazily from
+     * decoder-context tier selection (v4l2sl_detile_resolve) instead, and the
+     * verdict is cached cross-process so only the first context pays it. */
 
     /* Set context limits. Chrome sizes vaQueryConfigAttributes from
      * vaMaxNumConfigAttributes() == max_attributes. */

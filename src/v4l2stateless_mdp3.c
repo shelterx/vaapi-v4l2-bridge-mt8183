@@ -43,6 +43,10 @@
 
 #define MDP3_NBUFS         4
 
+/* No runtime dir to coordinate the MDP3 claim through: keep per-process order
+ * instead of failing. Shared by the claim lock and the probe lock below. */
+#define MDP3_CLAIM_NO_FILE (-2)
+
 /* Stage timing (V4L2SL_PROFILE): shows how much of a job is dma-buf import
  * (QBUF) versus the wait for the hardware. */
 static double g_stage[5];
@@ -358,7 +362,15 @@ static int mdp3_fw_selftest(void)
         }
     }
 
-    /* One job: queue the single buffer of each queue, then stream both. */
+    /* Production ordering: stream both queues on EMPTY queues first, then
+     * queue the frame. The m2m job fires on the QBUF that completes the frame
+     * while both queues stream - exactly what mdp3_init_locked() does. (The
+     * old QBUF-then-STREAMON order triggered the job inside STREAMON; measured,
+     * the ~2 s scp_ipi_send stall is the job either way.) */
+    if (mdp3_stream(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, 1) < 0 ||
+        mdp3_stream(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, 1) < 0)
+        goto done;
+
     memset(&b, 0, sizeof(b));
     b.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     b.index = 0;
@@ -374,10 +386,6 @@ static int mdp3_fw_selftest(void)
     b.length = cap_np;
     b.m.planes = cap_pl;
     if (ioctl(fd, VIDIOC_QBUF, &b) < 0)
-        goto done;
-
-    if (mdp3_stream(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, 1) < 0 ||
-        mdp3_stream(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, 1) < 0)
         goto done;
 
     {
@@ -412,35 +420,190 @@ done:
     return verdict;
 }
 
-/* Does this box have a usable mdp3 m2m path? Cached per process: the node
- * has to exist, and the firmware has to actually run a job - a node whose
- * firmware rejects every job must not take the hw tier, or every frame is
- * sent to a path that silently fails. Both checks run once, at first use. */
+/*
+ * Persistent MDP3 capability cache. The self-test submits a real job and can
+ * block ~2 s on firmware that cannot run it, so the verdict is shared across
+ * processes (Firefox, Chromium, mpv, separate driver instances) through a small
+ * file in the runtime dir, keyed by boot_id so it expires on reboot. Only a
+ * confirmed PASS or FAIL is persisted; a busy claim lock or an inconclusive
+ * self-test leaves the result UNKNOWN and is never cached, so a transient state
+ * cannot become a permanent "unavailable".
+ */
+static int mdp3_read_boot_id(char *out, unsigned len)
+{
+    FILE *f = fopen("/proc/sys/kernel/random/boot_id", "r");
+    size_t n;
+
+    if (!f)
+        return -1;
+    if (!fgets(out, (int)len, f)) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    n = strlen(out);
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r'))
+        out[--n] = 0;
+    return n ? 0 : -1;
+}
+
+static void mdp3_probe_cache_path(char *out, unsigned len)
+{
+    const char *dir = getenv("XDG_RUNTIME_DIR");
+
+    if (!dir || !dir[0])
+        dir = "/tmp";
+    snprintf(out, len, "%s/v4l2stateless-mdp3.probe", dir);
+}
+
+/* 1 on a cached PASS, 0 on a cached FAIL, -1 on miss for this boot. */
+static int mdp3_probe_cache_load(const char *path, const char *boot)
+{
+    char line[128];
+    FILE *f = fopen(path, "r");
+
+    if (!f)
+        return -1;
+    if (!fgets(line, sizeof(line), f)) {
+        fclose(f);
+        return -1;
+    }
+    line[strcspn(line, "\r\n")] = 0;
+    /* "mdp3probe v1 boot " is 18 bytes incl. the trailing space; the boot_id
+     * starts at offset 18. A mismatched length silently misses the cache. */
+    if (strncmp(line, "mdp3probe v1 boot ", 18) != 0 ||
+        strcmp(line + 18, boot) != 0) {
+        fclose(f);
+        return -1;
+    }
+    while (fgets(line, sizeof(line), f)) {
+        char *val = strchr(line, '=');
+
+        if (!val)
+            continue;
+        *val++ = 0;
+        line[strcspn(line, "\r\n")] = 0;
+        val[strcspn(val, "\r\n")] = 0;
+        if (!strcmp(line, "status")) {
+            fclose(f);
+            if (!strcmp(val, "pass"))
+                return 1;
+            if (!strcmp(val, "fail"))
+                return 0;
+            return -1;
+        }
+    }
+    fclose(f);
+    return -1;
+}
+
+static void mdp3_probe_cache_store(const char *path, const char *boot, int pass)
+{
+    char tmp[320];   /* path (<=300) + ".<pid>.tmp" + NUL */
+    FILE *f;
+
+    snprintf(tmp, sizeof(tmp), "%s.%d.tmp", path, (int)getpid());
+    f = fopen(tmp, "w");
+    if (!f)
+        return;
+    fprintf(f, "mdp3probe v1 boot %s\n", boot);
+    fprintf(f, "status=%s\n", pass ? "pass" : "fail");
+    if (fclose(f) == 0)
+        rename(tmp, path);
+    else
+        unlink(tmp);
+}
+
+/* Take the MDP3 claim lock without blocking so the self-test never contends
+ * with another application's active stream. Returns the fd (caller closes it)
+ * on success, -1 if another process holds the engine, or MDP3_CLAIM_NO_FILE
+ * when there is no runtime dir to coordinate through (proceed - nothing to
+ * guard). Mirrors mdp3_claim_open() below. */
+static int mdp3_probe_lock_take(void)
+{
+    const char *dir = getenv("XDG_RUNTIME_DIR");
+    char path[256];
+    int fd;
+
+    if (!dir || !dir[0])
+        dir = "/tmp";
+    snprintf(path, sizeof(path), "%s/v4l2stateless-mdp3.claim", dir);
+    fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return MDP3_CLAIM_NO_FILE;
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/*
+ * Does this box have a usable mdp3 m2m path? The node must exist and the
+ * firmware must actually run a job. Resolved lazily from decoder-context tier
+ * selection - never from vaInitialize, so an app's capability check is not held
+ * hostage by the self-test - and cached two ways: per process in `state`, and
+ * cross-process in the runtime-dir file above.
+ */
 int v4l2sl_mdp3_probe(void)
 {
     static int state = -1;   /* -1 unknown, 0 unusable, 1 usable */
     char path[32];
-    int fd;
+    char cpath[300];
+    char boot[64] = { 0 };
+    int fd, locked;
 
     if (state >= 0)
         return state;
+
+    mdp3_probe_cache_path(cpath, sizeof(cpath));
+    if (mdp3_read_boot_id(boot, sizeof(boot)) == 0) {
+        int cached = mdp3_probe_cache_load(cpath, boot);
+
+        if (cached >= 0) {
+            state = cached;
+            fprintf(stderr, "v4l2stateless: probe MDP3 de-tile -> cached %s "
+                            "(%s)\n", cached ? "pass" : "fail", cpath);
+            return state;
+        }
+    }
+
     fd = mdp3_open_node(path, sizeof(path));
     if (fd < 0) {
         state = 0;
         fprintf(stderr, "v4l2stateless: probe MDP3 de-tile -> no mtk-mdp3 "
                         "node - HW de-tile unavailable\n");
-        return 0;
+        if (boot[0])
+            mdp3_probe_cache_store(cpath, boot, 0);
+        return state;
     }
     close(fd);
+
+    /* Never run the self-test while another process is actively streaming on
+     * the MDP3: the job would contend with it. Leave the result UNKNOWN (no
+     * cache write, state stays -1) so the next caller retries. */
+    locked = mdp3_probe_lock_take();
+    if (locked == -1) {
+        fprintf(stderr, "v4l2stateless: probe MDP3 de-tile -> MDP3 in use by "
+                        "another process, deferring the self-test\n");
+        return 0;
+    }
+
     if (mdp3_fw_ok < 0)
         mdp3_fw_ok = mdp3_fw_selftest();
+
+    if (locked >= 0)
+        close(locked);
+
     if (mdp3_fw_ok == 0) {
         state = 0;
         fprintf(stderr,
                 "v4l2stateless: probe MDP3 de-tile -> %s present, but the "
                 "MDP3 firmware cannot run de-tile jobs - HW de-tile "
                 "unavailable\n", path);
-        return 0;
+        if (boot[0])
+            mdp3_probe_cache_store(cpath, boot, 0);
+        return state;
     }
     state = 1;
     fprintf(stderr,
@@ -448,7 +611,12 @@ int v4l2sl_mdp3_probe(void)
             mdp3_fw_ok == 1
                 ? "MDP3 firmware runs jobs - HW de-tile available"
                 : "self-test inconclusive - assuming HW de-tile available");
-    return 1;
+    /* Only a confirmed PASS is persisted; an inconclusive result fails open for
+     * this call but is not cached, so a one-off setup hiccup is not baked in
+     * for the whole boot. */
+    if (mdp3_fw_ok == 1 && boot[0])
+        mdp3_probe_cache_store(cpath, boot, 1);
+    return state;
 }
 
 static int mdp3_s_fmt(int fd, uint32_t type, uint32_t fourcc,
@@ -849,8 +1017,6 @@ int v4l2sl_mdp3_detile(struct v4l2sl_context *ctx, int buf_index,
  * claiming process holds the fd, so it cannot be leaked by a crash, and it is
  * released in v4l2sl_mdp3_fini() when the claiming context goes away.
  */
-#define MDP3_CLAIM_NO_FILE (-2)   /* no runtime dir: keep per-process order */
-
 static int g_mdp3_claim_fd = -1;
 
 static int mdp3_claim_open(void)
