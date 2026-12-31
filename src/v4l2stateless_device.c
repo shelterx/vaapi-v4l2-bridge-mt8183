@@ -1654,17 +1654,31 @@ static int pull_capture_inner(struct v4l2sl_context *ctx,
     int wants_hw = (ctx->detile == V4L2SL_DETILE_MDP3 && !ctx->mdp3.disabled) ||
                    (ctx->detile == V4L2SL_DETILE_GPU && v4l2sl_gpu_usable());
     hw_try = (fcc == V4L2_PIX_FMT_MM21) && surf->gbm_bo && geom_ok && wants_hw;
-    if (fcc == V4L2_PIX_FMT_MM21 && wants_hw && !ctx->sw_fallback_logged &&
-        (!surf->gbm_bo || !geom_ok)) {
+    /* Two distinct reasons hardware cannot take this frame; keep the levels
+     * separate. A missing BO is normal before the client exports the surface:
+     * that frame de-tiles in software while the context keeps its tier, and the
+     * bo appears on export. It is debug-only and must NOT consume
+     * sw_fallback_logged, or it would hide a later geometry mismatch. A BO
+     * whose rows disagree with the capture height is a real skip (the stream
+     * renegotiated under a kept surface) - warn once per context; it can persist
+     * until the client destroys the surface. Context-wide tier changes are the
+     * hw->gpu / hw->sw messages above; real hw failures the async-job path. */
+    if (fcc == V4L2_PIX_FMT_MM21 && wants_hw && !surf->gbm_bo) {
+        v4l2sl_explog(
+            "v4l2stateless: surface %u has no GBM BO yet; using software "
+            "de-tile for this frame (tier remains %s)\n",
+            (unsigned)surf->surface_id,
+            ctx->detile == V4L2SL_DETILE_MDP3 ? "MDP3" : "GPU");
+    }
+    if (fcc == V4L2_PIX_FMT_MM21 && wants_hw && surf->gbm_bo && !geom_ok &&
+        !ctx->sw_fallback_logged) {
         ctx->sw_fallback_logged = 1;
         fprintf(stderr,
-                "v4l2stateless: de-tile tier %s but surface %u %s "
-                "(bo_uv=%u alh=%u) - this context de-tiles in software\n",
-                ctx->detile == V4L2SL_DETILE_MDP3 ? "hw" : "gpu",
-                (unsigned)surf->surface_id,
-                surf->gbm_bo ? "bo geometry != capture geometry"
-                             : "has no bo (never exported)",
-                surf->bo_uv_rows, alh);
+                "v4l2stateless: %s de-tile skipped for surface %u: "
+                "BO UV rows=%u, capture rows=%u; using software de-tile "
+                "for this frame\n",
+                ctx->detile == V4L2SL_DETILE_MDP3 ? "MDP3" : "GPU",
+                (unsigned)surf->surface_id, surf->bo_uv_rows, alh);
     }
     if (!hw_try) {
         if (v4l2sl_mmap_one_capture(ctx, buf_index) < 0)

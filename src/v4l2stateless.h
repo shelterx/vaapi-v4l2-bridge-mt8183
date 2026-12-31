@@ -430,7 +430,7 @@ struct v4l2sl_context {
      * v4l2sl_detile_mode(). Every per-frame decision reads this, not the
      * global, so a context can pick its own tier. */
     enum v4l2sl_detile_mode detile;
-    uint8_t sw_fallback_logged;  /* one-shot: this context logged its sw fallback */
+    uint8_t sw_fallback_logged;  /* one-shot: logged this context's BO-geometry de-tile skip */
     /* This context's pending asynchronous de-tile job (one at a time). */
     struct v4l2sl_async_detile adetile;
 };
