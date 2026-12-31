@@ -574,6 +574,23 @@ void v4l2sl_gbm_detile_wait(struct v4l2sl_context *ctx)
     pthread_mutex_unlock(&a->lock);
 }
 
+/* Join the pending de-tile job only when it belongs to this surface. A
+ * client that pipelines frames can sync an older surface while a newer
+ * surface's job is in flight; joining that would serialise the streams.
+ * Check and join under one lock hold so the job cannot swap between them. */
+void v4l2sl_gbm_detile_wait_for(const struct v4l2sl_surface *s)
+{
+    struct v4l2sl_async_detile *a;
+
+    if (!s || !s->capture_owner)
+        return;
+    a = &s->capture_owner->adetile;
+    pthread_mutex_lock(&a->lock);
+    if (a->active && a->surf == s)
+        detile_join_locked(a);
+    pthread_mutex_unlock(&a->lock);
+}
+
 /* True when this surface's context has a de-tile job reading its slot. */
 int v4l2sl_gbm_detile_pending_for(const struct v4l2sl_surface *s)
 {

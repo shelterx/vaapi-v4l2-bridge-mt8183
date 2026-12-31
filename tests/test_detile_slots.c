@@ -167,6 +167,27 @@ int main(void)
         }
     }
 
+    /* Surface-specific sync: only the surface that owns the in-flight job is
+     * joined. A pipelined client syncing an older surface must not wait on a
+     * newer surface's job (vaSyncSurface used to join the whole context). */
+    {
+        struct v4l2sl_surface s_other;
+        surface_init(&s_other, &ctx_a);
+        if (v4l2sl_gbm_surface_ensure(&s_other) == 0) {
+            if (v4l2sl_gbm_surface_detile_async(&s_other, ysrc, usrc,
+                                                AW, AH) == 0) {
+                /* s_a shares ctx_a but does not own this job. */
+                v4l2sl_gbm_detile_wait_for(&s_a);
+                expect(v4l2sl_gbm_detile_pending_for(&s_other) == 1,
+                       "wait-for-unrelated-surface-leaves-job");
+                v4l2sl_gbm_detile_wait_for(&s_other);
+                expect(v4l2sl_gbm_detile_pending_for(&s_other) == 0,
+                       "wait-for-owner-surface-joins");
+            }
+            v4l2sl_gbm_surface_destroy(&s_other);
+        }
+    }
+
     /* Two contexts in parallel: separate sources, separate bos, separate
      * slots. If the slot were shared, one stream's job would be joined (or
      * its result taken) by the other and the bos would disagree with their

@@ -637,6 +637,9 @@ double v4l2sl_gbm_detile_last_wait_ms(void);
 void v4l2sl_gbm_detile_last_job(double *wall_ms, double *cpu_ms);
 /* True when the pending job is reading this surface's capture slot. */
 int v4l2sl_gbm_detile_pending_for(const struct v4l2sl_surface *s);
+/* Join the pending de-tile job only when it belongs to this surface, so a
+ * pipelined client syncing an older surface does not wait on a newer one. */
+void v4l2sl_gbm_detile_wait_for(const struct v4l2sl_surface *s);
 /* Lazy memfd: refill the memfd snapshot from the bo when a CPU-readback
  * caller (vaGetImage / vaDeriveImage / VPP source) needs it after a
  * bo-only pull_capture. */

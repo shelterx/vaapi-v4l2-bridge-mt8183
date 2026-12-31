@@ -2006,7 +2006,9 @@ v4l2sl_sync_surface(VADriverContextP ctx, VASurfaceID render_target)
                     render_target);
         return VA_STATUS_ERROR_INVALID_SURFACE;
     }
-    v4l2sl_gbm_detile_wait(own);
+    /* Only this surface's de-tile job: a pipelined client may have a newer
+     * surface's job in flight, and joining it would serialise the streams. */
+    v4l2sl_gbm_detile_wait_for(surface);
     if (own)
         v4l2sl_gpu_wait_pending(own);
 
