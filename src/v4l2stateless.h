@@ -236,7 +236,13 @@ enum v4l2sl_detile_mode v4l2sl_detile_resolve(struct v4l2sl_context *ctx);
 /* Reserve MDP3 for ctx (true if ctx now holds it or already did). Held until
  * v4l2sl_mdp3_fini(ctx), even if the hardware path later disables itself. */
 int v4l2sl_mdp3_claim(struct v4l2sl_context *ctx);
-/* 1 if an mdp3 m2m node exists (cached); does not run a job. */
+/*
+ * Whether the MDP3 de-tile path is usable. Cached per process and across
+ * processes in a boot-keyed runtime-dir file; on a cache miss it runs a real
+ * firmware self-test on the mdp3 node. If the engine is busy or the claim lock
+ * cannot be taken, the self-test is deferred - returns 0 for this tier decision
+ * but leaves the probe UNKNOWN (uncached), so a later context can retry.
+ */
 int v4l2sl_mdp3_probe(void);
 
 /*

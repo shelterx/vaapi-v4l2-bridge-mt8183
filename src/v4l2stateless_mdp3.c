@@ -43,10 +43,6 @@
 
 #define MDP3_NBUFS         4
 
-/* No runtime dir to coordinate the MDP3 claim through: keep per-process order
- * instead of failing. Shared by the claim lock and the probe lock below. */
-#define MDP3_CLAIM_NO_FILE (-2)
-
 /* Stage timing (V4L2SL_PROFILE): shows how much of a job is dma-buf import
  * (QBUF) versus the wait for the hardware. */
 static double g_stage[5];
@@ -516,9 +512,9 @@ static void mdp3_probe_cache_store(const char *path, const char *boot, int pass)
 
 /* Take the MDP3 claim lock without blocking so the self-test never contends
  * with another application's active stream. Returns the fd (caller closes it)
- * on success, -1 if another process holds the engine, or MDP3_CLAIM_NO_FILE
- * when there is no runtime dir to coordinate through (proceed - nothing to
- * guard). Mirrors mdp3_claim_open() below. */
+ * on success, -1 if another process holds the engine, or -2 if the lock could
+ * not be established at all. The caller defers the self-test in both negative
+ * cases rather than run it unguarded. Mirrors mdp3_claim_open() below. */
 static int mdp3_probe_lock_take(void)
 {
     const char *dir = getenv("XDG_RUNTIME_DIR");
@@ -530,10 +526,14 @@ static int mdp3_probe_lock_take(void)
     snprintf(path, sizeof(path), "%s/v4l2stateless-mdp3.claim", dir);
     fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0)
-        return MDP3_CLAIM_NO_FILE;
+        return -2;
     if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        int err = errno;
         close(fd);
-        return -1;
+        errno = err;
+        if (err == EWOULDBLOCK || err == EAGAIN)
+            return -1;
+        return -2;
     }
     return fd;
 }
@@ -583,17 +583,21 @@ int v4l2sl_mdp3_probe(void)
      * the MDP3: the job would contend with it. Leave the result UNKNOWN (no
      * cache write, state stays -1) so the next caller retries. */
     locked = mdp3_probe_lock_take();
-    if (locked == -1) {
-        fprintf(stderr, "v4l2stateless: probe MDP3 de-tile -> MDP3 in use by "
-                        "another process, deferring the self-test\n");
+    if (locked < 0) {
+        if (locked == -1)
+            fprintf(stderr, "v4l2stateless: probe MDP3 de-tile -> MDP3 in use "
+                            "by another process, deferring the self-test\n");
+        else
+            fprintf(stderr, "v4l2stateless: probe MDP3 de-tile -> cannot take "
+                            "the MDP3 claim lock (%s), deferring the self-test\n",
+                    strerror(errno));
         return 0;
     }
 
     if (mdp3_fw_ok < 0)
         mdp3_fw_ok = mdp3_fw_selftest();
 
-    if (locked >= 0)
-        close(locked);
+    close(locked);
 
     if (mdp3_fw_ok == 0) {
         state = 0;
@@ -1019,6 +1023,10 @@ int v4l2sl_mdp3_detile(struct v4l2sl_context *ctx, int buf_index,
  */
 static int g_mdp3_claim_fd = -1;
 
+/* Take the cross-process claim lock without blocking. Returns the fd (kept
+ * open until v4l2sl_mdp3_fini()) on success, -1 if another process holds the
+ * engine, or -2 if the lock could not be established at all. errno is preserved
+ * across the close() so the caller can report the real cause. */
 static int mdp3_claim_open(void)
 {
     const char *dir = getenv("XDG_RUNTIME_DIR");
@@ -1030,21 +1038,28 @@ static int mdp3_claim_open(void)
     snprintf(path, sizeof(path), "%s/v4l2stateless-mdp3.claim", dir);
     fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0)
-        return MDP3_CLAIM_NO_FILE;
+        return -2;
     if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        int err = errno;
         close(fd);
-        return -1;            /* another process is using the engine */
+        errno = err;
+        if (err == EWOULDBLOCK || err == EAGAIN)
+            return -1;
+        return -2;
     }
     return fd;
 }
 
-/* g_mdp3_lock held. */
+/* g_mdp3_lock held. Returns the claim fd (>= 0) on success, -1 if another
+ * process holds the engine, -2 if the lock could not be established. */
 static int mdp3_claim_take(void)
 {
-    if (g_mdp3_claim_fd >= 0 || g_mdp3_claim_fd == MDP3_CLAIM_NO_FILE)
-        return 1;
-    g_mdp3_claim_fd = mdp3_claim_open();
-    return g_mdp3_claim_fd >= 0 || g_mdp3_claim_fd == MDP3_CLAIM_NO_FILE;
+    if (g_mdp3_claim_fd >= 0)
+        return g_mdp3_claim_fd;
+    int fd = mdp3_claim_open();
+    if (fd >= 0)
+        g_mdp3_claim_fd = fd;
+    return fd;
 }
 
 int v4l2sl_mdp3_claim(struct v4l2sl_context *ctx)
@@ -1056,9 +1071,19 @@ int v4l2sl_mdp3_claim(struct v4l2sl_context *ctx)
     pthread_mutex_lock(&g_mdp3_lock);
     if (g_mdp3_claim == ctx) {
         got = 1;
-    } else if (!g_mdp3_claim && mdp3_claim_take()) {
-        g_mdp3_claim = ctx;
-        got = 1;
+    } else if (!g_mdp3_claim) {
+        int locked = mdp3_claim_take();
+        if (locked >= 0) {
+            g_mdp3_claim = ctx;
+            got = 1;
+        } else if (locked == -1) {
+            fprintf(stderr, "v4l2stateless: de-tile hw: mdp3 already in use, "
+                            "this process takes the gpu\n");
+        } else {
+            fprintf(stderr, "v4l2stateless: de-tile hw: cannot take the mdp3 "
+                            "claim lock (%s), this process takes the gpu\n",
+                    strerror(errno));
+        }
     } else {
         fprintf(stderr, "v4l2stateless: de-tile hw: mdp3 already in use, "
                         "this process takes the gpu\n");
