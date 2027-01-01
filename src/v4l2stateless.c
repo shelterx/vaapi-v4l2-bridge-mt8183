@@ -1988,16 +1988,13 @@ v4l2sl_sync_surface(VADriverContextP ctx, VASurfaceID render_target)
 {
     struct v4l2sl_driver_data *driver_data = ctx->pDriverData;
     struct v4l2sl_surface *surface;
-    struct v4l2sl_context *own = NULL;
 
-    /* A sync is about one surface, so it waits for that surface's context
-     * only: joining another stream's de-tile job (or reaping its GPU fences)
-     * would serialise the streams, which is exactly what the per-context job
-     * slot exists to avoid. */
+    /* A sync is about one surface, so it waits for that surface's de-tile job
+     * and GPU fence only: joining another stream's job (or reaping its GPU
+     * fences) would serialise the streams, which is exactly what the
+     * per-context job slot exists to avoid. */
     pthread_mutex_lock(&g_v4l2sl_lock);
     surface = v4l2sl_surface_by_id(driver_data, render_target);
-    if (surface)
-        own = surface->capture_owner;
     pthread_mutex_unlock(&g_v4l2sl_lock);
 
     if (!surface) {
@@ -2009,8 +2006,7 @@ v4l2sl_sync_surface(VADriverContextP ctx, VASurfaceID render_target)
     /* Only this surface's de-tile job: a pipelined client may have a newer
      * surface's job in flight, and joining it would serialise the streams. */
     v4l2sl_gbm_detile_wait_for(surface);
-    if (own)
-        v4l2sl_gpu_wait_pending(own);
+    v4l2sl_gpu_wait_surface(surface);
 
     pthread_mutex_lock(&g_v4l2sl_lock);
     /* Re-look-up: the surface may have been destroyed while we waited. */
