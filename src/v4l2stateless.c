@@ -203,6 +203,9 @@ static int v4l2sl_context_is_alive(struct v4l2sl_driver_data *dd,
                                    struct v4l2sl_context *c);
 static void null_capture_owner(struct v4l2sl_driver_data *dd,
                                struct v4l2sl_context *context);
+static VAStatus v4l2sl_destroy_surfaces(VADriverContextP ctx,
+                                        VASurfaceID *surfaces,
+                                        int num_surfaces);
 
 static VAStatus
 v4l2sl_terminate(VADriverContextP ctx)
@@ -783,11 +786,22 @@ v4l2sl_query_surface_attributes(VADriverContextP ctx,
     attribs[count].type          = VASurfaceAttribMemoryType;
     attribs[count].flags         = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE;
     attribs[count].value.type    = VAGenericValueTypeInteger;
+    /* Advertise only the import path actually implemented: legacy DRM PRIME
+     * (VASurfaceAttribExternalBuffers). PRIME_2 needs a VADRMPRIMESurfaceDescriptor
+     * and is refused at create, so advertising it would let a client believe an
+     * import that is silently dropped. */
     attribs[count].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_VA |
-#ifdef VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2
-                                   VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 |
-#endif
                                    VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME;
+    count++;
+
+    /* Placeholder for the external-buffer descriptor: SETTABLE with a NULL
+     * pointer tells clients vaCreateSurfaces2 accepts the attribute; the memory
+     * type above says which descriptor struct to pass. Reference drivers do the
+     * same. */
+    attribs[count].type          = VASurfaceAttribExternalBufferDescriptor;
+    attribs[count].flags         = VA_SURFACE_ATTRIB_SETTABLE;
+    attribs[count].value.type    = VAGenericValueTypePointer;
+    attribs[count].value.value.p = NULL;
     count++;
 
     if (!attrib_list) {
@@ -969,15 +983,23 @@ v4l2sl_create_surfaces2(VADriverContextP ctx,
         return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
     }
 
+    /* PRIME_2 import needs a VADRMPRIMESurfaceDescriptor and is not implemented.
+     * Refuse it outright instead of creating a surface that ignores the
+     * descriptor: clients that probe it (FFmpeg tries PRIME_2 first and falls
+     * back on error) must get a clear failure, not a surface backed by our own
+     * memfd. PRIME_2 can be added later. */
+    if (mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)
+        return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+
     VAStatus st = v4l2sl_create_surfaces(ctx, width, height, fourcc,
                                          num_surfaces, surfaces);
-    /* Bind the client's imported dma-buf as the surface bo so every de-tile
-     * engine lands the frame in the buffer the client samples (default on; opt
-     * out with V4L2SL_IMPORT_EXTBUF=0). On any refusal the surface keeps its
-     * memfd backing (the old behavior). */
+    /* An explicitly requested PRIME import must be honoured or the creation
+     * fails: keeping the memfd backing while returning success would hand the
+     * client a surface that is not the buffer it imported (the buffer-identity
+     * bug). V4L2SL_IMPORT_EXTBUF=0 is the deliberate opt-out that restores the
+     * old drop-the-import behavior and stays non-fatal. */
     if (st == VA_STATUS_SUCCESS && extbuf &&
-        mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME &&
-        v4l2sl_import_extbuf_wanted()) {
+        mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME) {
         const VASurfaceAttribExternalBuffers *eb = extbuf;
         uint32_t pitch = eb->num_planes > 0 ? eb->pitches[0] : 0;
         /* Derive the imported bo's UV row position from the descriptor's chroma
@@ -997,7 +1019,9 @@ v4l2sl_create_surfaces2(VADriverContextP ctx,
             geom_ok = eb->data_size >= eb->offsets[1] +
                                        (uint64_t)eb->pitches[1] * uv_plane_rows;
         }
-        if (eb->buffers && eb->num_buffers > 0 && geom_ok) {
+        if (!v4l2sl_import_extbuf_wanted()) {
+            /* Opt-out: keep the memfd backing (the old behavior). */
+        } else if (eb->buffers && eb->num_buffers > 0 && geom_ok) {
             for (unsigned int i = 0;
                  i < num_surfaces && i < (unsigned)eb->num_buffers; i++) {
                 int fd = (int)eb->buffers[i];
@@ -1009,22 +1033,30 @@ v4l2sl_create_surfaces2(VADriverContextP ctx,
                 pthread_mutex_lock(&g_v4l2sl_lock);
                 struct v4l2sl_surface *s =
                     v4l2sl_surface_by_id(ctx->pDriverData, surfaces[i]);
-                if (!s) {
-                    pthread_mutex_unlock(&g_v4l2sl_lock);
-                    continue;
-                }
-                int r = v4l2sl_gbm_surface_import_extbuf(s, fd, pitch,
-                                                         uv_rows);
+                int r = s ? v4l2sl_gbm_surface_import_extbuf(s, fd, pitch,
+                                                             uv_rows)
+                          : -1;
                 pthread_mutex_unlock(&g_v4l2sl_lock);
-                if (r != 0)
+                if (r != 0) {
                     v4l2sl_explog("v4l2stateless: create_surfaces2 "
-                                  "import-extbuf surf=%u fd=%d refused, "
-                                  "keeping memfd\n",
+                                  "import-extbuf surf=%u fd=%d refused\n",
                                   (unsigned)surfaces[i], fd);
+                    v4l2sl_destroy_surfaces(ctx, surfaces, num_surfaces);
+                    for (unsigned int j = 0; j < num_surfaces; j++)
+                        surfaces[j] = VA_INVALID_ID;
+                    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+                }
             }
-        } else if (eb->buffers && eb->num_buffers > 0) {
+        } else {
+            /* Import was requested but cannot be honoured: fail rather than
+             * hand back a surface that ignores the client's buffer. */
             v4l2sl_explog("v4l2stateless: create_surfaces2 import-extbuf "
-                          "descriptor geometry unvalidated, keeping memfd\n");
+                          "requested import refused (buffers=%u geom=%d)\n",
+                          eb->buffers ? eb->num_buffers : 0, geom_ok);
+            v4l2sl_destroy_surfaces(ctx, surfaces, num_surfaces);
+            for (unsigned int j = 0; j < num_surfaces; j++)
+                surfaces[j] = VA_INVALID_ID;
+            return VA_STATUS_ERROR_ALLOCATION_FAILED;
         }
     }
     return st;

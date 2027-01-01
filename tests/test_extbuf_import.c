@@ -95,6 +95,18 @@ static void fill_extbuf_attribs(VASurfaceAttrib *attribs,
     attribs[1].value.value.p = eb;
 }
 
+/* Count the surfaces still allocated in the driver's table. A refused
+ * vaCreateSurfaces2() must roll every surface it created back out, so this
+ * proves a failed import never leaves a half-bound pool behind. */
+static int count_allocated_surfaces(struct v4l2sl_driver_data *dd)
+{
+    int n = 0;
+    for (unsigned i = 0; i < V4L2SL_MAX_SURFACES; i++)
+        if (dd->surfaces[i])
+            n++;
+    return n;
+}
+
 int main(void)
 {
     struct VADriverContext vctx;
@@ -206,18 +218,41 @@ int main(void)
         expect_true(s && s->memfd_fd >= 0, "import-memfd-kept");
         vtable.vaDestroySurfaces(&vctx, surf, 1);
 
-        /* --- bad fd refused loudly: surface keeps its memfd, no bo bound --- */
+        /* --- bad fd refused loudly: the creation fails and the surface is
+         * rolled back, so the client never gets a surface that silently
+         * ignores its buffer (the buffer-identity bug). --- */
+        int before = count_allocated_surfaces(vctx.pDriverData);
         bufs[0] = (uintptr_t)(int)-1;   /* driver casts back to int -> -1 */
         fill_extbuf_attribs(attribs, &eb, bufs, (uint32_t)src_stride);
         surf[0] = VA_INVALID_ID;
         st = vtable.vaCreateSurfaces2(&vctx, VA_RT_FORMAT_YUV420, W, H, surf, 1,
                                       attribs, 2);
-        expect_true(st == VA_STATUS_SUCCESS, "refuse-create-status");
-        s = v4l2sl_surface_by_id(vctx.pDriverData, surf[0]);
-        expect_true(s != NULL, "refuse-surface-exists");
-        expect_true(s && s->gbm_bo == NULL, "refuse-no-bo");
-        expect_true(s && s->memfd_fd >= 0, "refuse-memfd-kept");
-        vtable.vaDestroySurfaces(&vctx, surf, 1);
+        expect_true(st == VA_STATUS_ERROR_ALLOCATION_FAILED,
+                    "refuse-create-status");
+        expect_true(surf[0] == VA_INVALID_ID, "refuse-invalid-id");
+        expect_true(count_allocated_surfaces(vctx.pDriverData) == before,
+                    "refuse-surface-rolled-back");
+
+        /* --- partial-import rollback: surface 0 imports cleanly, surface 1
+         * gets a bad fd. The whole creation must fail and BOTH surfaces roll
+         * back — a half-bound pool would leak or hand the client a mix of
+         * imported and memfd-backed surfaces. --- */
+        uintptr_t bufs2[2];
+        VASurfaceID surf2[2];
+        int before2 = count_allocated_surfaces(vctx.pDriverData);
+        bufs2[0] = (uintptr_t)dmabuf_fd;      /* first import succeeds */
+        bufs2[1] = (uintptr_t)(int)-1;        /* second import fails */
+        fill_extbuf_attribs(attribs, &eb, bufs2, (uint32_t)src_stride);
+        eb.num_buffers = 2;
+        surf2[0] = surf2[1] = VA_INVALID_ID;
+        st = vtable.vaCreateSurfaces2(&vctx, VA_RT_FORMAT_YUV420, W, H, surf2, 2,
+                                      attribs, 2);
+        expect_true(st == VA_STATUS_ERROR_ALLOCATION_FAILED,
+                    "partial-refuse-create-status");
+        expect_true(surf2[0] == VA_INVALID_ID && surf2[1] == VA_INVALID_ID,
+                    "partial-refuse-invalid-id");
+        expect_true(count_allocated_surfaces(vctx.pDriverData) == before2,
+                    "partial-refuse-rolled-back");
     } else {
         /* --- import opted out: the client dma-buf is ignored, memfd kept --- */
         bufs[0] = (uintptr_t)dmabuf_fd;
