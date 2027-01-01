@@ -113,8 +113,8 @@ int v4l2sl_gbm_surface_upload(struct v4l2sl_surface *s, const void *src,
     if (!s || !s->gbm_bo || !src || !src_stride)
         return -1;
     /* vaPutImage / sync() write the same bo a pending de-tile may be
-     * writing; join first so the two never interleave. */
-    v4l2sl_gbm_detile_wait(s->capture_owner);
+     * writing; join this surface's job first so the two never interleave. */
+    v4l2sl_gbm_detile_wait_for(s);
     pthread_mutex_lock(&g_bo_map_lock);
     dst = gbm_bo_map(s->gbm_bo, 0, 0, w, uv + (uv + 1) / 2,
                      GBM_BO_TRANSFER_WRITE, &mstride, &map_data);
@@ -142,7 +142,7 @@ static int memfd_refill_from_bo(struct v4l2sl_surface *s)
     uint8_t *bo_data = NULL, *dst;
     uint32_t bo_stride = 0;
 
-    v4l2sl_gbm_detile_wait(s->capture_owner);   /* bo may still be written */
+    v4l2sl_gbm_detile_wait_for(s);   /* bo may still be written */
     v4l2sl_gpu_wait_surface(s); /* ... and the GPU may still be rendering it */
     if (s->memfd_fd < 0 || !s->stride || !s->aligned_h)
         return -1;
@@ -760,7 +760,7 @@ void v4l2sl_gbm_surface_destroy(struct v4l2sl_surface *s)
      * expects it may be NULL): return before touching it. */
     if (!s)
         return;
-    v4l2sl_gbm_detile_wait(s->capture_owner);
+    v4l2sl_gbm_detile_wait_for(s);
     /* The bo is about to be freed; the GPU may still be rendering into it. */
     v4l2sl_gpu_wait_surface(s);
     v4l2sl_gpu_forget_surface(s);
