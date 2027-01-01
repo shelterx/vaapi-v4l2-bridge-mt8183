@@ -7,6 +7,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "v4l2stateless.h"
 
@@ -32,19 +33,74 @@ static enum v4l2sl_detile_mode resolve(const char *mode,
     return v4l2sl_detile_resolve(ctx);
 }
 
+/* Seed the private runtime dir's MDP3 probe cache with a PASS so the tier test
+ * never runs the firmware self-test or touches the real MDP3 node. The probe
+ * reads this cache before opening the node, so the ladder is exercised
+ * deterministically even while a browser holds the production engine. Returns
+ * 0 on success, -1 if the cache could not be seeded; the caller must treat that
+ * as fatal, because a cache miss would fall through to the real self-test. */
+static int seed_mdp3_probe_cache(void)
+{
+    const char *dir = getenv("XDG_RUNTIME_DIR");
+    char path[512];
+    char boot[64] = { 0 };
+    FILE *src, *dst;
+    size_t n;
+
+    if (!dir || !dir[0])
+        return -1;
+
+    src = fopen("/proc/sys/kernel/random/boot_id", "r");
+    if (!src)
+        return -1;
+    if (!fgets(boot, sizeof(boot), src)) {
+        fclose(src);
+        return -1;
+    }
+    fclose(src);
+    n = strlen(boot);
+    while (n > 0 && (boot[n - 1] == '\n' || boot[n - 1] == '\r'))
+        boot[--n] = 0;
+    if (!n)
+        return -1;
+
+    snprintf(path, sizeof(path), "%s/v4l2stateless-mdp3.probe", dir);
+    dst = fopen(path, "w");
+    if (!dst)
+        return -1;
+    fprintf(dst, "mdp3probe v1 boot %s\n", boot);
+    fprintf(dst, "status=pass\n");
+    if (fclose(dst) != 0)
+        return -1;
+    return 0;
+}
+
 int main(void)
 {
     /*
-     * The MDP3 claim is also arbitrated across processes through a lock file
-     * in $XDG_RUNTIME_DIR, so a browser that is playing video holds it and
-     * this test's first context would come up on the GPU instead. Use a
-     * private runtime dir: the test is about this process's ladder, not about
-     * what else is running on the box.
+     * The MDP3 claim is arbitrated across processes through a lock file in
+     * $XDG_RUNTIME_DIR, so a browser playing video would hold it and push this
+     * test's first context onto the GPU. A private runtime dir keeps the ladder
+     * independent of what else is running, and a seeded PASS probe cache
+     * deliberately simulates MDP3 availability - the firmware self-test never
+     * runs and the real node is never touched. This test covers the tier policy,
+     * not the hardware, so setup failure is fatal: a cache miss would fall
+     * through to the real self-test.
      */
     char rt[] = "/tmp/v4l2sl-test-XXXXXX";
 
-    if (mkdtemp(rt))
-        setenv("XDG_RUNTIME_DIR", rt, 1);
+    if (!mkdtemp(rt)) {
+        perror("mkdtemp");
+        return 1;
+    }
+    if (setenv("XDG_RUNTIME_DIR", rt, 1) < 0) {
+        perror("setenv");
+        return 1;
+    }
+    if (seed_mdp3_probe_cache() < 0) {
+        fprintf(stderr, "FAIL: cannot seed MDP3 probe cache\n");
+        return 1;
+    }
 
     struct v4l2sl_context *a = calloc(1, sizeof(*a));
     struct v4l2sl_context *b = calloc(1, sizeof(*b));
