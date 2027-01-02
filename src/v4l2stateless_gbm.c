@@ -507,6 +507,9 @@ static void *async_detile_main(void *arg)
         a->ok = v4l2sl_gbm_surface_detile_mm21(a->surf, a->ysrc, a->usrc,
                                               a->aw, a->ah) == 0;
     }
+    /* The work is done and ok is final; publish it before the profiling clocks
+     * so a concurrent status query sees the result as soon as it exists. */
+    atomic_store(&a->done, 1);
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
     clock_gettime(CLOCK_MONOTONIC, &w1);
     wall = ts_ms(&w0, &w1);
@@ -544,6 +547,15 @@ static void detile_join_locked(struct v4l2sl_async_detile *a)
             fprintf(stderr,
                     "v4l2stateless: async wait blocked %.1f ms\n", waited);
     }
+    /* Record the outcome on the surface before the slot goes inactive: the
+     * client may sync after another thread reaped the job. a->ok already folds
+     * in software recovery, so only an unrecoverable job records an error.
+     * Atomic: the reaper and the client are different threads. */
+    if (a->surf)
+        __atomic_store_n(&a->surf->completion_error,
+                         a->ok ? VA_STATUS_SUCCESS
+                               : VA_STATUS_ERROR_OPERATION_FAILED,
+                         __ATOMIC_RELEASE);
     a->active = 0;
     if (a->ok && a->recovered) {
         static int n;
@@ -574,10 +586,10 @@ void v4l2sl_gbm_detile_wait(struct v4l2sl_context *ctx)
     pthread_mutex_unlock(&a->lock);
 }
 
-/* Join the pending de-tile job only when it belongs to this surface. A
- * client that pipelines frames can sync an older surface while a newer
- * surface's job is in flight; joining that would serialise the streams.
- * Check and join under one lock hold so the job cannot swap between them. */
+/* Join the pending de-tile job only when it belongs to this surface; a
+ * pipelined client syncing an older surface must not wait on a newer one.
+ * Check and join under one lock hold. The join records the outcome on the
+ * surface, so it survives even when another thread reaps the job first. */
 void v4l2sl_gbm_detile_wait_for(const struct v4l2sl_surface *s)
 {
     struct v4l2sl_async_detile *a;
@@ -589,6 +601,24 @@ void v4l2sl_gbm_detile_wait_for(const struct v4l2sl_surface *s)
     if (a->active && a->surf == s)
         detile_join_locked(a);
     pthread_mutex_unlock(&a->lock);
+}
+
+/* Nonblocking counterpart of the join above, for vaQuerySurfaceStatus: 0 = no
+ * job for s, 1 = running, 2 = finished. A finished job's outcome lives on the
+ * surface's completion_error, not reported here. */
+int v4l2sl_gbm_detile_state_for(const struct v4l2sl_surface *s)
+{
+    struct v4l2sl_async_detile *a;
+    int state = 0;
+
+    if (!s || !s->capture_owner)
+        return 0;
+    a = &s->capture_owner->adetile;
+    pthread_mutex_lock(&a->lock);
+    if (a->active && a->surf == s)
+        state = atomic_load(&a->done) ? 2 : 1;
+    pthread_mutex_unlock(&a->lock);
+    return state;
 }
 
 /* True when this surface's context has a de-tile job reading its slot. */
@@ -637,6 +667,7 @@ int v4l2sl_gbm_detile_async_hw(struct v4l2sl_context *ctx,
     a->ralh = alh;
     a->recovered = 0;
     a->ok = 0;
+    atomic_store(&a->done, 0);
     rc = pthread_create(&a->th, NULL, async_detile_main, a);
     if (rc == 0) {
         a->active = 1;
@@ -679,6 +710,7 @@ int v4l2sl_gbm_surface_detile_async(struct v4l2sl_surface *s,
     a->aw = aw;
     a->ah = ah;
     a->ok = 0;
+    atomic_store(&a->done, 0);
     rc = pthread_create(&a->th, NULL, async_detile_main, a);
     if (rc == 0)
         a->active = 1;

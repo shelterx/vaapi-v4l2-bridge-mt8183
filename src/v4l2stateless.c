@@ -874,6 +874,7 @@ v4l2sl_create_surfaces(VADriverContextP ctx,
         surface->height = height;
         surface->format = format;
         surface->status = VASurfaceReady;
+        surface->completion_error = VA_STATUS_SUCCESS;
         surface->buf_index = -1;
         surface->cap_view = NULL;
         surface->memfd_fd = -1;
@@ -1767,6 +1768,11 @@ v4l2sl_begin_picture(VADriverContextP ctx,
      * corrupt frame must not survive into the next one, or end_picture's
      * "keep Skipped" guard would hide a frame that decoded fine. */
     surface->status = VASurfaceRendering;
+    /* Re-targeting clears the previous picture's completion result: a stale
+     * de-tile failure must not be reported for the new frame. Atomic because the
+     * de-tile join writes this field from another thread. */
+    __atomic_store_n(&surface->completion_error, VA_STATUS_SUCCESS,
+                     __ATOMIC_RELEASE);
 
     /* If this surface still holds a decoded capture buffer, return it to the
      * free pool — being re-targeted means its previous frame is obsolete
@@ -2020,6 +2026,7 @@ v4l2sl_sync_surface(VADriverContextP ctx, VASurfaceID render_target)
 {
     struct v4l2sl_driver_data *driver_data = ctx->pDriverData;
     struct v4l2sl_surface *surface;
+    VAStatus result;
 
     /* A sync is about one surface, so it waits for that surface's de-tile job
      * and GPU fence only: joining another stream's job (or reaping its GPU
@@ -2035,25 +2042,32 @@ v4l2sl_sync_surface(VADriverContextP ctx, VASurfaceID render_target)
                     render_target);
         return VA_STATUS_ERROR_INVALID_SURFACE;
     }
-    /* Only this surface's de-tile job: a pipelined client may have a newer
-     * surface's job in flight, and joining it would serialise the streams. */
+    /* Only this surface's de-tile job: joining a newer surface's job would
+     * serialise the streams. The join records the outcome on the surface, so it
+     * survives even when another thread reaped it first. */
     v4l2sl_gbm_detile_wait_for(surface);
     v4l2sl_gpu_wait_surface(surface);
 
     pthread_mutex_lock(&g_v4l2sl_lock);
     /* Re-look-up: the surface may have been destroyed while we waited. */
     surface = v4l2sl_surface_by_id(driver_data, render_target);
-    if (surface) {
-        /* Decoding runs synchronously inside vaEndPicture (single request in
-         * flight), so by the time the client syncs, the frame — if it decoded
-         * — is already attached to the surface as a capture-buffer DMA-BUF.
-         * A skipped surface keeps its status: Ready would claim a frame that
-         * was never decoded (see v4l2sl_end_picture). */
-        if (surface->status != VASurfaceSkipped)
-            surface->status = VASurfaceReady;
+    if (!surface) {
+        pthread_mutex_unlock(&g_v4l2sl_lock);
+        return VA_STATUS_ERROR_INVALID_SURFACE;
     }
+    /* Return the surface's stored outcome, not a blanket success: an
+     * unrecoverable de-tile failure is reported here (OPERATION_FAILED) instead
+     * of masked by Ready. Cleared only when the surface is re-targeted. */
+    result = __atomic_load_n(&surface->completion_error, __ATOMIC_ACQUIRE);
+    /* Decoding runs synchronously inside vaEndPicture (single request in
+     * flight), so by the time the client syncs, the frame — if it decoded
+     * — is already attached to the surface as a capture-buffer DMA-BUF.
+     * A skipped surface keeps its status: Ready would claim a frame that
+     * was never decoded (see v4l2sl_end_picture). */
+    if (surface->status != VASurfaceSkipped)
+        surface->status = VASurfaceReady;
     pthread_mutex_unlock(&g_v4l2sl_lock);
-    return surface ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_INVALID_SURFACE;
+    return result;
 }
 
 static VAStatus
@@ -2064,11 +2078,21 @@ v4l2sl_query_surface_status(VADriverContextP ctx,
     struct v4l2sl_driver_data *driver_data = ctx->pDriverData;
     struct v4l2sl_surface *surface;
     VAStatus st = VA_STATUS_ERROR_INVALID_SURFACE;
+    int detile_state;
 
     pthread_mutex_lock(&g_v4l2sl_lock);
     surface = v4l2sl_surface_by_id(driver_data, render_target);
     if (surface) {
-        *status = surface->status;
+        /* Report the real pending state, not the cached status: Rendering while
+         * a de-tile job or GPU write fence is outstanding, Ready once done. A
+         * completed-but-invalid frame is still Ready; its failure is reported by
+         * vaSyncSurface, not by VASurfaceSkipped (encoder-only). The driver lock
+         * is held; neither helper takes it, so there is no inversion. */
+        detile_state = v4l2sl_gbm_detile_state_for(surface);
+        if (detile_state == 1 || v4l2sl_gpu_fence_pending(surface))
+            *status = VASurfaceRendering;
+        else
+            *status = VASurfaceReady;
         st = VA_STATUS_SUCCESS;
     }
     pthread_mutex_unlock(&g_v4l2sl_lock);

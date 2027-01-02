@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <pthread.h>
 #include <poll.h>
+#include <stdatomic.h>
 #include <va/va.h>
 #include <va/va_backend.h>
 #include <va/va_dec_vp8.h>
@@ -84,6 +85,11 @@ struct v4l2sl_surface {
     unsigned int format;     /* VA fourcc (NV12/P010/YUY2/ARGB) */
     unsigned int rt_format;
     VASurfaceStatus status;
+    /* Persistent outcome of the last picture: SUCCESS, or the error an
+     * unrecoverable de-tile left behind. Set by the de-tile join, cleared on
+     * re-target, returned by vaSyncSurface. Atomic: join and sync are
+     * different threads. */
+    VAStatus completion_error;
     int has_pic;             /* holds a decoded picture snapshot (bo/memfd) */
     int buf_index;           /* V4L2 capture buffer index, -1 if not allocated */
     struct v4l2sl_context *capture_owner; /* context that allocated buf_index */
@@ -259,6 +265,9 @@ struct v4l2sl_async_detile {
     pthread_t th;
     int active;             /* job posted, not yet joined */
     int ok;                 /* job succeeded, or was recovered in software */
+    /* Set by the worker once the job is finished, so ok is final. The status
+     * query reads it without joining (joining would block), hence atomic. */
+    atomic_int done;
     int failed_once;        /* async path unusable for this context */
     struct v4l2sl_context *ctx;
     struct v4l2sl_surface *surf;
@@ -644,8 +653,13 @@ void v4l2sl_gbm_detile_last_job(double *wall_ms, double *cpu_ms);
 /* True when the pending job is reading this surface's capture slot. */
 int v4l2sl_gbm_detile_pending_for(const struct v4l2sl_surface *s);
 /* Join the pending de-tile job only when it belongs to this surface, so a
- * pipelined client syncing an older surface does not wait on a newer one. */
+ * pipelined client does not wait on a newer one. The join records the outcome
+ * on the surface, so it survives even when another thread reaps it first. */
 void v4l2sl_gbm_detile_wait_for(const struct v4l2sl_surface *s);
+/* Nonblocking: is this surface's de-tile work still pending? 0 = no job,
+ * 1 = running, 2 = finished. A finished job's outcome lives on the surface's
+ * completion_error, not reported here. */
+int v4l2sl_gbm_detile_state_for(const struct v4l2sl_surface *s);
 /* Lazy memfd: refill the memfd snapshot from the bo when a CPU-readback
  * caller (vaGetImage / vaDeriveImage / VPP source) needs it after a
  * bo-only pull_capture. */
@@ -708,6 +722,10 @@ int v4l2sl_gpu_probe(void);
  * the CPU touches the pixels (memfd refill, destroy); the display handoff is
  * ordered by the GPU queue and must not block. */
 void v4l2sl_gpu_wait_surface(struct v4l2sl_surface *s);
+/* Nonblocking: is the GPU still writing this surface's bo? 1 when a write
+ * fence is outstanding, 0 otherwise. Never consumes the fence; vaSyncSurface
+ * still waits for and closes it. */
+int v4l2sl_gpu_fence_pending(const struct v4l2sl_surface *s);
 /* Same, for a decoder capture slot about to be re-queued: the GPU job keeps
  * reading the plane dma-bufs after the worker returns. `fd` is the decoder's
  * fd, because slot numbers are only unique within one context. */

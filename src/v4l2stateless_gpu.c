@@ -727,6 +727,32 @@ void v4l2sl_gpu_wait_surface(struct v4l2sl_surface *s)
         gpu_poll_close(fd, "bo");
 }
 
+/* Nonblocking counterpart of v4l2sl_gpu_wait_surface: is the GPU still writing
+ * this surface's bo? 1 when a fence is outstanding, 0 otherwise. The GPU lock is
+ * held across the zero-timeout poll so the fence fd cannot be recycled; the
+ * fence is not consumed (vaSyncSurface still waits for and closes it). */
+int v4l2sl_gpu_fence_pending(const struct v4l2sl_surface *s)
+{
+    struct pollfd pf;
+    int fd, r;
+
+    if (!s)
+        return 0;
+    pthread_mutex_lock(&g_gpu_lock);
+    fd = s->gpu_fence_fd;
+    if (fd <= 2) {           /* no fence (same guard gpu_take_fence_locked uses) */
+        pthread_mutex_unlock(&g_gpu_lock);
+        return 0;
+    }
+    pf.fd = fd;
+    pf.events = POLLIN;
+    do {
+        r = poll(&pf, 1, 0);
+    } while (r < 0 && errno == EINTR);
+    pthread_mutex_unlock(&g_gpu_lock);
+    return r <= 0;
+}
+
 /* Reap every outstanding write fence. Called when the decoder's buffers are
  * about to be freed or renegotiated: the GPU may still be reading them. */
 void v4l2sl_gpu_wait_pending(struct v4l2sl_context *ctx)
